@@ -1,0 +1,9 @@
+azure-ai-projects
+azure-identity
+python-dotenv
+pandas
+openpyxl
+streamlit
+fastapi
+uvicorn
+pydantic

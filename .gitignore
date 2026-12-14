@@ -1,0 +1,20 @@
+# Environment / secrets
+.env
+.streamlit/secrets.toml
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.log
+
+# Project data (generated locally, not source code)
+test_data/
+tailoring_plans/
+*.xlsx
+
+# IDE / editor
+.idea/
+.vscode/
