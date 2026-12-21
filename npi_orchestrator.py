@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 from azure.identity import AzureCliCredential
 from azure.ai.projects import AIProjectClient
 from excel_adapter import parse_excel_to_npi_contract
+from npi_decision import decide_gate, parse_discipline_result
 
 load_dotenv()
 
@@ -136,6 +137,9 @@ def build_discipline_prompt(discipline: str, contract: dict) -> str:
         "lifecycle_guidance": gate_phase_rules,
         "project_metadata": contract["project_metadata"],
         "gate_deliverables": gate_deliverables,
+        # Code-computed facts (sums, TBD ids, metadata indicators). Agents must
+        # cite these verbatim and must NOT recompute them or claim them missing.
+        "deterministic_facts": contract.get("deterministic_checks", {}),
     }
 
     if contract.get("additional_unmapped_sheets"):
@@ -151,9 +155,23 @@ def build_discipline_prompt(discipline: str, contract: dict) -> str:
     elif discipline == "CM":
         base_payload["cm_configuration_data"] = contract.get("cm_configuration_data", [])
 
+    severity_rubric = (
+        "SEVERITY & EVIDENCE RUBRIC (binding): "
+        "(1) Every finding MUST cite evidence from deterministic_facts, gate_deliverables, or project_metadata (exact IDs/values). "
+        "Never recompute sums/counts that deterministic_facts already provides, and never claim a value is missing if it appears there or in project_metadata. "
+        "(2) Severity: Critical = blocking only (Mandatory_IAI/Mandatory_Project deliverable missing/not approved/not CM-released, safety block, FRACAS critical, system budget limit exceeded). "
+        "Major = Mandatory_Conditional gaps when triggered (e.g. SW>1800h), open major NCR, PPQA not done, critical-path delay. "
+        "Minor = Non-Mandatory items, timing-only issues (e.g. quality table <7 days but submitted), minor TBDs with a closure path. "
+        "(3) Verdict mapping: 'pass' if no Critical/Major findings (Minor findings allowed); 'fail' only if a Critical or Major finding exists in YOUR discipline; "
+        "'insufficient information' only if a required input is truly absent. "
+        "(4) Audit ONLY deliverables/evidence relevant to your discipline and to this gate's gate_deliverables list; do not demand artifacts of later gates. "
+        "The final gate decision is computed deterministically in code from your structured findings -- calibrated severity matters more than volume of findings."
+    )
+
     return (
         f"Execute NPI 5.04 Gate Audit in Review Mode for gate '{target_gate}'.\n"
         f"Write all findings and descriptions strictly in English.\n"
+        f"{severity_rubric}\n"
         f"Analyze the following standardized project input contract and return ONLY your Uniform Response Contract JSON:\n\n"
         f"{json.dumps(base_payload, indent=2, ensure_ascii=False)}"
     )
@@ -173,8 +191,10 @@ def run_gate_audit(
     excel_path: str,
     gate_name: str = "DDRR",
     selected_agents: list[str] | None = None,
+    use_llm_rationale: bool = True,
 ) -> dict:
-    """End-to-End Orchestration: Excel -> Selected Discipline Agents -> Scoped Gater Decision."""
+    """End-to-End: Excel -> Discipline Agents (LLM judgement) -> Deterministic Decision (code)
+    -> optional GATER rationale (LLM narration only; cannot override the code decision)."""
     print(f"\n[1/3] Parsing Excel file '{excel_path}' for gate '{gate_name}'...")
     contract = parse_excel_to_npi_contract(excel_path, gate_name)
     project_id = contract["project_metadata"].get("Project_ID", "UNKNOWN")
@@ -211,44 +231,83 @@ def run_gate_audit(
             status_msg = f"ERROR: {res['error']}" if "error" in res else "completed"
             print(f"   -> {disc}: {status_msg}")
 
-    print("[3/3] Sending consolidated discipline reports to Gater for final Gate Decision...")
-    gater_schema_example = {
+    # Format-repair retry: LLM output format drifts nondeterministically; if a
+    # discipline response has no parseable verdict, re-ask once with an explicit
+    # schema reminder instead of letting a format failure downgrade the gate.
+    for disc in agents_to_run:
+        probe = parse_discipline_result(disc, discipline_results.get(disc, {}))
+        if probe["verdict"] != "unknown":
+            continue
+        print(f"   -> {disc}: verdict unparseable, requesting format repair...")
+        repair_prompt = (
+            build_discipline_prompt(disc, contract)
+            + "\n\nFORMAT REPAIR (binding): Your previous response could not be parsed. "
+              "Return ONLY one JSON object with EXACTLY these top-level keys: "
+              "\"agent\", \"verdict\" (value exactly one of: pass | fail | insufficient information), "
+              "\"findings\" (array of {\"id\",\"severity\":\"Critical|Major|Minor\",\"category\",\"description\",\"evidence\"}), "
+              "\"confidence\" (low|medium|high), \"escalate\" ({\"required\": true|false, \"reason\": \"...\"}). "
+              "No prose outside the JSON."
+        )
+        repaired = invoke_single_agent(disc, repair_prompt)
+        if parse_discipline_result(disc, repaired)["verdict"] != "unknown":
+            discipline_results[disc] = repaired
+            print(f"   -> {disc}: format repaired")
+        else:
+            print(f"   -> {disc}: format repair failed (will be treated as insufficient information)")
+
+    # --- Deterministic decision layer (Code -> LLM -> Code) ---
+    # Facts and the final decision are computed in code (npi_decision.py).
+    # The GATER LLM is consulted ONLY for rationale; it cannot change the decision.
+    print("[3/3] Computing deterministic gate decision from facts + discipline verdicts...")
+    parsed_disciplines = {
+        disc: parse_discipline_result(disc, discipline_results.get(disc, {}))
+        for disc in DISCIPLINE_AGENTS
+    }
+    decision = decide_gate(contract, parsed_disciplines)
+    parsed_summary = {
         "project_id": project_id,
         "gate": gate_name,
         "audit_scope": "PARTIAL (User-Filtered)" if is_partial_scope else "FULL GATE AUDIT",
         "evaluated_agents": agents_to_run,
-        "approved_agents": ["SE"],
-        "final_decision": "DARK GREEN | ORANGE | RED",
-        "rejected_agents": [
-            {
-                "agent": "ENG",
-                "verdict": "fail | insufficient information",
-                "reasons": ["Concise reason 1", "Concise reason 2"],
-            }
-        ],
+        "approved_agents": decision["approved_agents"],
+        "rejected_agents": decision["rejected_agents"],
+        "final_decision": decision["final_decision"],
+        "decision_source": decision["decision_source"],
+        "decision_basis": decision["decision_basis"],
+        "deterministic_facts": decision["deterministic_facts"],
+        "fact_counts": decision["fact_counts"],
+        "llm_only_fail_agents": decision["llm_only_fail_agents"],
+        "insufficient_agents": decision["insufficient_agents"],
     }
+    print(f"      Deterministic decision: {decision['final_decision']} "
+          f"(blocking={decision['fact_counts']['blocking']}, major={decision['fact_counts']['major']}, "
+          f"minor={decision['fact_counts']['minor']})")
 
-    gater_prompt = (
-        f"Execute Gate Readiness Review for gate '{gate_name}' on project '{project_id}'.\n"
-        f"IMPORTANT RULES:\n"
-        f"1. Output ONLY a single valid raw JSON object in English. Do NOT include markdown prose, tables, duplicate JSON blocks, or Hebrew text.\n"
-        f"2. SCOPE RULE: Evaluate ONLY the agents listed in 'evaluated_agents': {agents_to_run}. "
-        f"Any agent marked as 'not_evaluated' was intentionally excluded by user filter or gate tailoring — DO NOT penalize or fail the gate for 'not_evaluated' agents.\n"
-        f"3. Base 'final_decision' (DARK GREEN, ORANGE, or RED) strictly on the verdicts of {agents_to_run}.\n"
-        f"4. Populate 'approved_agents' with the agents from {agents_to_run} whose verdict is 'pass', and 'rejected_agents' with those whose verdict is NOT 'pass'.\n"
-        f"5. Follow this exact JSON structure:\n"
-        f"{json.dumps(gater_schema_example, indent=2)}\n\n"
-        f"Discipline audit responses:\n"
-        f"{json.dumps(discipline_results, indent=2, ensure_ascii=False)}"
-    )
-
-    gater_result = invoke_single_agent(GATER_AGENT_NAME, gater_prompt)
-    raw_gater = gater_result.get("raw_response", str(gater_result))
-
-    try:
-        parsed_summary = _extract_json_block(raw_gater)
-    except Exception:
-        parsed_summary = {"raw_fallback": raw_gater}
+    if use_llm_rationale:
+        print("      Asking GATER agent for rationale only (decision is fixed by code)...")
+        rationale_schema = {
+            "decision_echo": decision["final_decision"],
+            "rationale": "Concise justification consistent with decision_basis",
+            "key_risks": ["Risk 1"],
+            "qm7_actions": [{"action": "...", "owner_discipline": "PM", "evidence": "..."}],
+        }
+        gater_prompt = (
+            f"You are the GATER agent in RATIONALE-ONLY mode. A deterministic rulebook has ALREADY decided this gate.\n"
+            f"Project '{project_id}', gate '{gate_name}', deterministic decision: {decision['final_decision']}.\n"
+            f"RULES:\n"
+            f"1. Output ONLY a single valid raw JSON object in English matching this structure (do NOT change the decision):\n"
+            f"{json.dumps(rationale_schema, indent=2)}\n"
+            f"2. decision_echo MUST equal '{decision['final_decision']}' exactly. Every claim must cite evidence from the deterministic facts or discipline findings below.\n"
+            f"3. Agents marked 'not_evaluated' were intentionally excluded -- do not penalize them.\n\n"
+            f"Decision basis (code):\n{json.dumps(decision['decision_basis'], indent=2, ensure_ascii=False)}\n\n"
+            f"Deterministic facts (code):\n{json.dumps(decision['deterministic_facts'], indent=2, ensure_ascii=False)}\n\n"
+            f"Parsed discipline outputs:\n{json.dumps({a: parsed_disciplines[a] for a in agents_to_run}, indent=2, ensure_ascii=False, default=str)}"
+        )
+        gater_result = invoke_single_agent(GATER_AGENT_NAME, gater_prompt)
+        try:
+            parsed_summary["gater_rationale"] = _extract_json_block(gater_result.get("raw_response", ""))
+        except Exception as e:
+            parsed_summary["gater_rationale_error"] = f"{type(e).__name__}: {e}; raw={str(gater_result)[:500]}"
 
     return {
         "project_id": project_id,
@@ -257,6 +316,8 @@ def run_gate_audit(
         "skipped_agents": skipped_reasons,
         "summary": parsed_summary,
         "discipline_outputs": discipline_results,
+        "parsed_discipline_outputs": parsed_disciplines,
+        "deterministic_facts": decision["deterministic_facts"],
     }
 
 
@@ -278,6 +339,10 @@ def print_concise_report(report: dict):
     print(f"Audit Scope: {summary.get('audit_scope', 'N/A')}")
     print(f"Evaluated Agents: {', '.join(evaluated) if evaluated else 'None'}")
     print(f"Final Decision: {summary['final_decision']}")
+    if summary.get("decision_source"):
+        print(f"Decision Source: {summary['decision_source']}")
+    for basis_line in (summary.get("decision_basis") or [])[:6]:
+        print(f"  Basis: {basis_line}")
     print(f"Approved Agents: {', '.join(approved) if approved else 'None'}")
 
     if not rejected:

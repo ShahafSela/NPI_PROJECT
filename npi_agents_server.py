@@ -53,11 +53,17 @@ def evaluate_pm_tailoring(df: pd.DataFrame) -> Dict[str, Any]:
             issues.append(f"קיימות {open_comments} הערות סקר פתוחות")
 
         if issues:
+            mtype = str(row.get("Mandatory_Type", "")).strip()
+            # Guide rule (NPI 5.04 §2.1.3 / Ch.10): missing/unapproved/unreleased
+            # Mandatory_IAI or Mandatory_Project deliverables BLOCK gate passage (RED).
+            severity = "blocking" if mtype in ("Mandatory_IAI", "Mandatory_Project") else "major"
             findings.append({
                 "artifact_id": row.get("Artifact_ID"),
                 "artifact_name": row.get("Artifact_Name"),
                 "discipline": row.get("Discipline"),
                 "release_level": row.get("Release_Level"),
+                "mandatory_type": mtype,
+                "severity": severity,
                 "issues": issues
             })
 
@@ -86,6 +92,7 @@ def evaluate_se_requirements(df: pd.DataFrame, gate: str) -> Dict[str, Any]:
     for _, row in tbd_rows.iterrows():
         findings.append({
             "type": "OPEN_TBD",
+            "severity": "major",
             "req_id": row.get("Req_ID"),
             "sub_system": row.get("Sub_System"),
             "owner": row.get("Owner"),
@@ -103,6 +110,8 @@ def evaluate_se_requirements(df: pd.DataFrame, gate: str) -> Dict[str, Any]:
 
     sub_df = df[df["Sub_System"] != "System_Level"]
     # חישוב סכום המשקלים המוקצים (לפי תקציב תתי-מערכות שהוקצו בדרישות התיכון)
+    # NOTE: head(10) is a legacy cap; correct only if <=10 requirement rows carry
+    # positive allocated weight (budget rows). New datasets must keep it that way.
     allocated_df = sub_df[sub_df["Allocated_Weight_Kg"] > 0].head(10)
     total_allocated_weight = round(float(allocated_df["Allocated_Weight_Kg"].sum()), 2)
 
@@ -111,6 +120,7 @@ def evaluate_se_requirements(df: pd.DataFrame, gate: str) -> Dict[str, Any]:
         weight_exceeded = True
         findings.append({
             "type": "WEIGHT_BUDGET_EXCEEDED",
+            "severity": "blocking",
             "max_limit_kg": max_weight_limit,
             "actual_sum_kg": total_allocated_weight,
             "delta_kg": round(total_allocated_weight - max_weight_limit, 2),
@@ -125,6 +135,7 @@ def evaluate_se_requirements(df: pd.DataFrame, gate: str) -> Dict[str, Any]:
         for _, row in missing_stp.iterrows():
             findings.append({
                 "type": "MISSING_TEST_PROCEDURE",
+                "severity": "blocking" if str(gate).upper().strip() == "TRR" else "major",
                 "req_id": row.get("Req_ID"),
                 "sub_system": row.get("Sub_System"),
                 "owner": row.get("Owner"),
@@ -240,7 +251,14 @@ def run_gater_orchestration(file_name: str, project_id: str = "PRJ-2026-IAI-01",
     qa_res = evaluate_qa_fracas(qa_df) if qa_df is not None else {"status": "NOT_APPLICABLE_AT_THIS_GATE"}
 
     # לוגיקת פסיקת Gater לפי פרק 10.2 (ירוק כהה / כתום / אדום)
-    if qa_res.get("status") == "CRITICAL_BLOCK":
+    # RED = any blocking fact: QA critical block, a blocking PM finding
+    # (Mandatory_IAI/Project gap), weight-budget exceedance, or (at TRR) missing STP.
+    blocking = (
+        qa_res.get("status") == "CRITICAL_BLOCK"
+        or any(f.get("severity") == "blocking" for f in (pm_res.get("findings") or []))
+        or any(f.get("severity") == "blocking" for f in (se_res.get("findings") or []))
+    )
+    if blocking:
         gate_decision = "RED"
         hebrew_status = "אדום (לא מאושר — סכנה לפרויקט / נדרש אישור מנהל מפעל)"
     elif any(r.get("status") == "FAIL" for r in [pm_res, se_res, pmo_res, qa_res]):

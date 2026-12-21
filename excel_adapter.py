@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 import pandas as pd
 
@@ -124,6 +125,7 @@ def parse_excel_to_npi_contract(excel_path: str, gate_name: str = "DDRR") -> dic
 
         max_weight = None
         total_allocated_weight = None
+        weight_limit_source = None
 
         if weight_col:
             if subsys_col:
@@ -138,6 +140,24 @@ def parse_excel_to_npi_contract(excel_path: str, gate_name: str = "DDRR") -> dic
 
             if not constraint_rows.empty:
                 max_weight = float(pd.to_numeric(constraint_rows[weight_col], errors="coerce").fillna(0).sum())
+                weight_limit_source = "subsystem_constraint_row"
+
+            # Preferred source: the SYSTEM CONSTRAINT limit stated in requirement
+            # TEXT (e.g. "shall not exceed 28.0 kg"), as in npi_agents_server.py.
+            # The subsystem-column heuristic above misses rows labelled
+            # "System_Level", which previously left the limit as None.
+            text_cols = [c for c in req_clean.columns
+                         if any(k in str(c).lower() for k in ("requirement", "description", "text"))]
+            for col in text_cols:
+                for val in req_clean[col].astype(str):
+                    if "SYSTEM CONSTRAINT" in val.upper():
+                        m = re.search(r"(\d+(?:\.\d+)?)\s*kg", val, re.IGNORECASE)
+                        if m:
+                            max_weight = float(m.group(1))
+                            weight_limit_source = f"requirement_text:{col}"
+                            break
+                if weight_limit_source and weight_limit_source.startswith("requirement_text"):
+                    break
 
             total_allocated_weight = float(
                 pd.to_numeric(subsys_rows[weight_col], errors="coerce").fillna(0).sum()
@@ -147,6 +167,7 @@ def parse_excel_to_npi_contract(excel_path: str, gate_name: str = "DDRR") -> dic
             "open_tbd_count": int(len(tbd_rows)),
             "open_tbd_ids": open_tbd_ids,
             "system_weight_limit_kg": max_weight,
+            "weight_limit_source": weight_limit_source,
             "total_allocated_weight_kg": round(total_allocated_weight, 2)
             if total_allocated_weight is not None
             else None,
@@ -154,6 +175,46 @@ def parse_excel_to_npi_contract(excel_path: str, gate_name: str = "DDRR") -> dic
             if (max_weight is not None and total_allocated_weight is not None)
             else None,
         }
+
+    # 4b. Deterministic project-metadata indicators (quality-table timing,
+    # budget/schedule variance, QM7/NCR/waiver/PPQA). Agents must cite these
+    # facts instead of re-deriving or claiming them missing.
+    def _meta_num(candidates):
+        cols = {str(k).strip().lower(): v for k, v in metadata.items()}
+        for cand in candidates:
+            if cand.lower() in cols:
+                try:
+                    return float(cols[cand.lower()])
+                except (TypeError, ValueError):
+                    return None
+        for cand in candidates:
+            for key_low, val in cols.items():
+                if cand.lower() in key_low:
+                    try:
+                        return float(val)
+                    except (TypeError, ValueError):
+                        return None
+        return None
+
+    def _meta_str(candidates):
+        cols = {str(k).strip().lower(): v for k, v in metadata.items()}
+        for cand in candidates:
+            if cand.lower() in cols:
+                return str(cols[cand.lower()])
+        return None
+
+    qdays = _meta_num(["Quality_Table_Submitted_Days_Before_Gate", "Quality_Table_Submitted_Days_Before"])
+    meta_checks = {
+        "quality_table_submitted_days_before_gate": qdays,
+        "quality_table_submitted_late": (qdays < 7) if qdays is not None else None,
+        "budget_variance_pct": _meta_num(["Budget_Variance_Pct"]),
+        "schedule_variance_days": _meta_num(["Schedule_Variance_Days"]),
+        "open_overdue_qm7_actions": _meta_num(["Open_Overdue_QM7_Actions", "QM7_Open_Items"]),
+        "open_major_critical_ncrs": _meta_num(["Open_Major_Critical_NCRs", "Open_Critical_NCRs"]),
+        "unapproved_waivers": _meta_num(["Unapproved_Waivers"]),
+        "ppqa_audit_done": _meta_str(["PPQA_Audit_Done"]),
+    }
+    deterministic_checks = {**se_summary.get("deterministic_checks", {}), **meta_checks}
 
     # 5. PMO, QA, and CM Data
     pmo_data = _clean_records(pmo_df)
@@ -171,6 +232,7 @@ def parse_excel_to_npi_contract(excel_path: str, gate_name: str = "DDRR") -> dic
         "qa_audits_and_ncrs": qa_data,
         "cm_configuration_data": cm_data,
         "additional_unmapped_sheets": extra_sheets,
+        "deterministic_checks": deterministic_checks,
     }
 
 

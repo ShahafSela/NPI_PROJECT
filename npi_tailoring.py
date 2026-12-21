@@ -34,7 +34,7 @@ def invoke_tailoring_agent(project_profile: dict, max_retries: int = 3) -> dict:
         "tailoring_summary": "Executive rationale citing IAI NPI 5.04 Chapter 4 & Appendix B",
         "applicable_gates": [
             {
-                "Gate": "SRR | PDRR | CDRR | DDRR | TRR | PRR",
+                "Gate": "PDC | ERR | PDRR | DDRR | EMRR | FMRR | TRR | DCR | PRR | SPR  (Table 2 names; BTP projects may instead use Guide Ch.8 gates PA | ERR | PORR | FPRR | SPR | ST | CSR -- never SRR/CDRR)",
                 "Status": "Required | Merged | Waived",
                 "Merged_Into_Or_Notes": "e.g., Standalone gate OR Merged with PDRR",
                 "Mandatory_Disciplines": ["PM", "SE", "PMO", "QA"],
@@ -64,12 +64,13 @@ def invoke_tailoring_agent(project_profile: dict, max_retries: int = 3) -> dict:
         "Execute IAI NPI Guide 800.01.02 (Version 5.04) Tailoring in **Planning Mode** for the project profile below.\n"
         "GENERAL PRINCIPLES (Apply dynamically based on the project's actual characteristics and your NPI 5.04 knowledge base):\n"
         "1. Output ONLY a single valid raw JSON object in English. Do NOT output markdown prose, duplicate JSON blocks, or Hebrew text.\n"
-        "2. Evaluate all 6 standard NPI gates (SRR, PDRR, CDRR, DDRR, TRR, PRR) individually and decide whether each gate should be 'Required', 'Merged', or 'Waived' based on the project's lifecycle, scope, hardware/manufacturing involvement, software workload, and risk level per NPI 5.04 Chapter 4.\n"
+        "2. Evaluate ALL IAI NPI 5.04 Table 2 gates (PDC, ERR, PDRR, DDRR, EMRR, FMRR, TRR, DCR, PRR, SPR) individually and decide whether each gate should be 'Required', 'Merged', or 'Waived' based on the project's lifecycle, scope, hardware/manufacturing involvement, software workload, and risk level per NPI 5.04 Chapter 4. Use ONLY these gate names (never SRR/CDRR). 'Merged' must name its target gate in Merged_Into_Or_Notes; 'Waived' requires an explicit justification and is forbidden for mandatory stages (Initiation/Evaluation).\n"
         "3. Populate 'deliverables_plan' ONLY for gates whose status is 'Required' (or the target gate of a 'Merged' pair). Do NOT generate deliverables for 'Waived' gates.\n"
         "4. Apply NPI 5.04 deterministic rules accurately (e.g., Table 10 threshold: standalone software engineering artifacts like SDP, SDD, STD, STR are mandatory ONLY when SW_Work_Hours > 1800, unless explicitly justified by high software risk).\n"
         "5. In 'deliverables_plan', the 'Discipline' field MUST be a SINGLE string code from ['SE', 'PM', 'PMO', 'QA', 'ENG', 'CM'] — never combine codes with '|' or commas.\n"
         "6. Progress Release_Level logically across the project's active gates ('P' Preliminary -> 'U' Updated -> 'F' Final).\n"
         "7.For every gate marked 'Required', include the core Mandatory_IAI deliverables for ALL Mandatory_Disciplines listed for that gate (e.g., PMP for PM, SRS/SEMP for SE, Schedule/Budget Baseline for PMO, and Deliverables Quality Review Table / QAP for QA), so the generated plan will pass a full gate readiness audit.\n"
+        "9. BTP REFERENCE BASELINE (anchor, not a hard rule): if Lifecycle is Build-to-Print, START from the Ch.8 baseline in your instructions (PA/ERR Required; PORR+FPRR as core production gates; development gates waived; no standalone TRR; CM/QA/PMO center of gravity), then ADAPT it using Scope_Description and Risk_Level (delta design / high risk reintroduces proportional design controls). Justify every deviation from the baseline by its profile characteristic. Never default a pure BTP project to the full-development template (no standalone FMRR/TRR).\n"
         "8. Follow this exact JSON structure:\n"
         f"{json.dumps(schema_example, indent=2)}\n\n"
         "Project Profile Input:\n"

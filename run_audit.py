@@ -1,6 +1,6 @@
 import tkinter as tk
 from tkinter import filedialog
-from npi_orchestrator import run_gate_audit
+from npi_orchestrator import print_concise_report, run_gate_audit
 
 def main():
     root = tk.Tk()
@@ -18,8 +18,7 @@ def main():
     gate = input("Enter target gate (press Enter for default 'DDRR'): ").strip() or "DDRR"
 
     result = run_gate_audit(excel_path, gate_name=gate)
-    print(f"\n================ FINAL GATER REPORT ================\n")
-    print(result["gater_decision"])
+    print_concise_report(result)
 
 if __name__ == "__main__":
     main()
