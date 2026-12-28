@@ -24,8 +24,11 @@ CENTRAL_GATES = [
     ("DCR", "Development Completion"),
     ("PRR", "Production Readiness"),
     ("SPR", "Serial Production Readiness"),
+    ("ST", "Service Tag"),
+    ("COD", "Completion of Delivery"),
+    ("CSR", "Customer Service Readiness"),
 ]
-GATE_NAME_RE = re.compile(r"_(PDC|ERR|PDRR|CDRR|DDRR|EMRR|FMRR|TRR|DCR|PRR|SPR)_")
+GATE_NAME_RE = re.compile(r"_(PDC|ERR|PDRR|CDRR|DDRR|EMRR|FMRR|TRR|DCR|PRR|SPR|ST|COD|CSR)_")
 GATE_ORDER = [g for g, _ in CENTRAL_GATES]
 
 # Reference list of ALL possible gates (shown below the project roadmap, not in it)
@@ -45,6 +48,7 @@ ALL_GATE_REFERENCE = [
     ("PORR", "Planning & Organization Readiness (BTP)", "BTP: התארגנות לייצור — שלמות TDP, מוכנות ספקים וכלים"),
     ("FPRR", "First Production Readiness (BTP)", "BTP: מוכנות לייצור ראשון (מקביל PRR)"),
     ("ST", "Service Tag", "תג שמיש — מעבר לשירות לקוח"),
+    ("COD", "Completion of Delivery", "השלמת מסירה — מעבר לתמיכת אחריות"),
     ("CSR", "Customer Service Readiness", "מוכנות לשירות לקוח / ליווי בתקופת האחריות"),
 ]
 

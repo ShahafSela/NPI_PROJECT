@@ -18,6 +18,7 @@ DISCIPLINE_AGENTS = ["SE", "PM", "PMO", "QA", "ENG", "CM"]
 GATER_AGENT_NAME = "GATER"
 
 GATE_DISCIPLINE_MATRIX = {
+    "ERR":  {"PM": "F", "SE": "F", "PMO": "F", "QA": "F", "CM": "AR", "ENG": "AR"},  # guide Table 2: ENG/CM are AR at ERR
     "SRR":  {"PM": "F", "SE": "F", "PMO": "F", "QA": "F", "CM": "AR", "ENG": "AR"},
     "PDRR": {"PM": "F", "SE": "F", "PMO": "F", "QA": "F", "CM": "F",  "ENG": "AR"},
     "CDRR": {"PM": "F", "SE": "F", "PMO": "F", "QA": "F", "CM": "F",  "ENG": "F"},
@@ -125,9 +126,9 @@ def build_discipline_prompt(discipline: str, contract: dict) -> str:
     # 2. Gate-phase context hint so agents do NOT demand late-lifecycle artifacts at early gates
     gate_phase_rules = (
         "GATE-PHASE LIFECYCLE RULE (NPI 5.04): Evaluate ONLY artifacts appropriate for the current gate phase. "
-        "At SRR/PDRR (early requirements/preliminary phase), only planning & requirements artifacts (e.g., SDP, SRS) apply — "
-        "NEVER fail SRR or PDRR for missing detailed design (SDD), test procedures (STD), test reports (STR), or unit test results, "
-        "which belong to later gates (CDRR/DDRR/TRR/PRR)."
+        "At ERR/PDRR (evaluation / preliminary phase), only planning & requirements artifacts (e.g., SDP, SRS) apply — "
+        "NEVER fail ERR or PDRR for missing detailed design (SDD), test descriptions (STD), test reports (STR), VDD or ATP/ATR, "
+        "which belong to later gates (DDRR/EMRR/FMRR/TRR/DCR). SDD and HDP are non-mandatory (guide Table 10) and must not fail any gate by themselves."
     )
 
     base_payload = {
