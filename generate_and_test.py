@@ -1,6 +1,6 @@
 from pathlib import Path
 import pandas as pd
-from npi_orchestrator import run_gate_audit
+from npi_orchestrator import print_concise_report, run_gate_audit
 
 
 def create_synthetic_excel_cases(output_dir: str = "test_data"):
@@ -129,4 +129,4 @@ if __name__ == "__main__":
     ]:
         result = run_gate_audit(test_file, gate_name="DDRR")
         print(f"\n================ RESULT FOR {test_file} ================\n")
-        print(result["gater_decision"])
+        print_concise_report(result)

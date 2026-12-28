@@ -19,6 +19,11 @@ Responsibilities are deliberately split:
 import json
 import re
 from collections import Counter
+from npi_constants import (
+    QUALITY_TABLE_LEAD_DAYS,
+    evaluate_table10_triggers,
+    is_conditional_trigger_met,
+)
 
 SEVERITY_RANK = {"blocking": 3, "major": 2, "minor": 1}
 _SEVERITY_ALIASES = {
@@ -120,7 +125,13 @@ def parse_discipline_result(agent: str, payload: dict) -> dict:
 
 
 def _num(value):
+    if value is None:
+        return None
     try:
+        if isinstance(value, str):
+            value = value.strip().replace(",", "")
+            if not value:
+                return None
         return float(value)
     except (TypeError, ValueError):
         return None
@@ -149,7 +160,7 @@ def compute_deterministic_facts(contract: dict) -> list[dict]:
     facts: list[dict] = []
     gate = str(contract.get("target_gate", "")).upper().strip()
     metadata = contract.get("project_metadata", {}) or {}
-    sw_hours = _num(_meta_get(metadata, ["SW_Work_Hours", "Software_Work_Hours"])) or 0.0
+    table10_triggers = evaluate_table10_triggers(metadata)
 
     # --- Deliverables (Full-Kit rules, field-name tolerant) ---
     deliverables = contract.get("deliverables", []) or []
@@ -158,15 +169,20 @@ def compute_deterministic_facts(contract: dict) -> list[dict]:
                          if has_gate_col else deliverables)
     for d in gate_deliverables:
         artifact_id = str(d.get("Artifact_ID", "") or d.get("Artifact_Name", "") or "?")
+        artifact_name = str(d.get("Artifact_Name", "") or "")
         discipline = str(d.get("Discipline", "") or "").upper().strip() or None
         mtype = str(d.get("Mandatory_Type") or d.get("Classification") or "").strip()
+        trigger_rule = str(d.get("Trigger_Rule", "") or "").strip()
         status = str(d.get("Artifact_Status") or d.get("Status") or "").strip()
         cm = str(d.get("CM_Released", "") or "").strip()
         peer = str(d.get("Peer_Review_Done", "") or "").strip()
         comments = _num(d.get("Open_Review_Comments")) or 0.0
         is_mandatory = mtype.lower().startswith("mandatory")
         blocking_types = ("mandatory_iai", "mandatory_project")
-        triggered = (sw_hours > 1800) if mtype.lower() == "mandatory_conditional" else True
+        if mtype.lower() == "mandatory_conditional":
+            triggered, trigger_label = is_conditional_trigger_met(trigger_rule, table10_triggers, artifact_name)
+        else:
+            triggered, trigger_label = True, ""
 
         def sev(kind):  # kind: 'status' (hard) or 'process' (peer/comments)
             if not is_mandatory:
@@ -191,8 +207,9 @@ def compute_deterministic_facts(contract: dict) -> list[dict]:
         if issues:
             worst = max(issues, key=lambda x: SEVERITY_RANK[x[0]])[0]
             detail = "; ".join(msg for _, msg in issues)
+            trig_suffix = f" [trigger={trigger_label}:{'met' if triggered else 'not_met'}]" if trigger_label else ""
             facts.append(_fact("MISSING_OR_INCOMPLETE_DELIVERABLE", worst, discipline,
-                               f"deliverables[{artifact_id}] Mandatory_Type={mtype or 'n/a'}: {detail}", artifact_id))
+                               f"deliverables[{artifact_id}] Mandatory_Type={mtype or 'n/a'}{trig_suffix}: {detail}", artifact_id))
 
     # --- SE engineering facts (from adapter deterministic checks) ---
     se_checks = (contract.get("se_engineering_data", {}) or {}).get("deterministic_checks", {}) or {}
@@ -218,12 +235,12 @@ def compute_deterministic_facts(contract: dict) -> list[dict]:
                                    str(r.get("Req_ID", ""))))
 
     # --- PMO schedule facts ---
-    for t in contract.get("pmo_schedule_budget", []) or []:
+    pmo_rows = contract.get("pmo_schedule_budget", []) or []
+    pmo_has_gate_col = any(str(x.get("Gate", "")).strip() for x in pmo_rows)
+    for t in pmo_rows:
         tgate = str(t.get("Gate", gate)).upper().strip()
-        if has_gate_col and tgate != gate and any("Gate" in x for x in (contract.get("pmo_schedule_budget") or [])):
-            # schedule sheets are usually already gate-scoped; only filter when gate values exist
-            if t.get("Gate"):
-                continue
+        if pmo_has_gate_col and t.get("Gate") and tgate != gate:
+            continue
         delay = _num(t.get("Delay_Days")) or 0.0
         if str(t.get("Critical_Path", "")).strip().lower() == "yes" and delay > 0:
             facts.append(_fact("CRITICAL_PATH_DELAY", "major", "PMO",
@@ -247,34 +264,64 @@ def compute_deterministic_facts(contract: dict) -> list[dict]:
             facts.append(_fact("RECURRING_FRACAS_FAILURE", "blocking", "QA",
                                f"Quality_FRACAS_QA Component_Name={comp} occurrences={count} (>=3)", comp))
 
-    # --- Project-metadata indicators ---
-    qdays = _num(_meta_get(metadata, ["Quality_Table_Submitted_Days_Before_Gate",
-                                      "Quality_Table_Submitted_Days_Before"]))
-    if qdays is not None and qdays < 7:
-        facts.append(_fact("QUALITY_TABLE_LATE", "minor", "QA",
-                           f"project_metadata.Quality_Table_Submitted_Days_Before_Gate={int(qdays)} (<7)"))
-    budget_var = _num(_meta_get(metadata, ["Budget_Variance_Pct"]))
+    # --- Project-metadata indicators (with deterministic_checks fallback from PMO/QA sheets) ---
+    det_checks = contract.get("deterministic_checks", {}) or {}
+
+    def _indicator_num(meta_keys: list[str], det_key: str) -> tuple[float | None, str]:
+        val = _num(_meta_get(metadata, meta_keys))
+        if val is not None:
+            return val, f"project_metadata.{meta_keys[0]}"
+        val = _num(det_checks.get(det_key))
+        if val is not None:
+            return val, f"deterministic_checks.{det_key}"
+        return None, ""
+
+    def _indicator_str(meta_keys: list[str], det_key: str) -> tuple[str | None, str]:
+        val = _meta_get(metadata, meta_keys)
+        if val is not None and str(val).strip() != "":
+            return str(val).strip(), f"project_metadata.{meta_keys[0]}"
+        val = det_checks.get(det_key)
+        if val is not None and str(val).strip() != "":
+            return str(val).strip(), f"deterministic_checks.{det_key}"
+        return None, ""
+
+    qdays, qdays_src = _indicator_num(
+        ["Quality_Table_Submitted_Days_Before_Gate", "Quality_Table_Submitted_Days_Before"],
+        "quality_table_submitted_days_before_gate",
+    )
+    if qdays is not None and qdays < QUALITY_TABLE_LEAD_DAYS:
+        facts.append(_fact("QUALITY_TABLE_LATE", "minor", "QA", f"{qdays_src}={int(qdays)} (<{QUALITY_TABLE_LEAD_DAYS})"))
+
+    budget_var, bvar_src = _indicator_num(
+        ["Budget_Variance_Pct", "Budget_Overrun_Pct"],
+        "budget_variance_pct",
+    )
     if budget_var is not None and budget_var > 5:
-        facts.append(_fact("BUDGET_VARIANCE", "major", "PMO",
-                           f"project_metadata.Budget_Variance_Pct={budget_var} (>5%)"))
+        facts.append(_fact("BUDGET_VARIANCE", "major", "PMO", f"{bvar_src}={budget_var} (>5%)"))
     elif budget_var is not None and budget_var > 2:
-        facts.append(_fact("BUDGET_VARIANCE", "minor", "PMO",
-                           f"project_metadata.Budget_Variance_Pct={budget_var} (>2%)"))
-    qm7 = _num(_meta_get(metadata, ["Open_Overdue_QM7_Actions", "QM7_Open_Items"]))
+        facts.append(_fact("BUDGET_VARIANCE", "minor", "PMO", f"{bvar_src}={budget_var} (>2%)"))
+
+    qm7, qm7_src = _indicator_num(
+        ["Open_Overdue_QM7_Actions", "QM7_Open_Items"],
+        "open_overdue_qm7_actions",
+    )
     if qm7:
-        facts.append(_fact("QM7_OVERDUE", "minor", "PMO",
-                           f"project_metadata.Open_Overdue_QM7_Actions={int(qm7)}"))
-    ncrs = _num(_meta_get(metadata, ["Open_Major_Critical_NCRs", "Open_Critical_NCRs"]))
+        facts.append(_fact("QM7_OVERDUE", "minor", "PMO", f"{qm7_src}={int(qm7)}"))
+
+    ncrs, ncrs_src = _indicator_num(
+        ["Open_Major_Critical_NCRs", "Open_Critical_NCRs"],
+        "open_major_critical_ncrs",
+    )
     if ncrs:
-        facts.append(_fact("OPEN_MAJOR_NCR", "major", "QA",
-                           f"project_metadata.Open_Major_Critical_NCRs={int(ncrs)}"))
-    waivers = _num(_meta_get(metadata, ["Unapproved_Waivers"]))
+        facts.append(_fact("OPEN_MAJOR_NCR", "major", "QA", f"{ncrs_src}={int(ncrs)}"))
+
+    waivers, waivers_src = _indicator_num(["Unapproved_Waivers"], "unapproved_waivers")
     if waivers:
-        facts.append(_fact("UNAPPROVED_WAIVER", "major", "QA",
-                           f"project_metadata.Unapproved_Waivers={int(waivers)}"))
-    ppqa = _meta_get(metadata, ["PPQA_Audit_Done"])
-    if ppqa is not None and str(ppqa).strip().lower() == "no":
-        facts.append(_fact("PPQA_NOT_DONE", "major", "QA", "project_metadata.PPQA_Audit_Done=No"))
+        facts.append(_fact("UNAPPROVED_WAIVER", "major", "QA", f"{waivers_src}={int(waivers)}"))
+
+    ppqa, ppqa_src = _indicator_str(["PPQA_Audit_Done"], "ppqa_audit_done")
+    if ppqa is not None and ppqa.lower() == "no":
+        facts.append(_fact("PPQA_NOT_DONE", "major", "QA", f"{ppqa_src}=No"))
 
     facts.sort(key=lambda f: -SEVERITY_RANK[f["severity"]])
     return facts

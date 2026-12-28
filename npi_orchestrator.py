@@ -2,33 +2,40 @@ import json
 import os
 import sys
 import time
-import tkinter as tk
-from tkinter import filedialog
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dotenv import load_dotenv
-from azure.identity import AzureCliCredential
-from azure.ai.projects import AIProjectClient
 from excel_adapter import parse_excel_to_npi_contract
-from npi_decision import decide_gate, parse_discipline_result
+from npi_constants import (
+    DISCIPLINE_AGENTS,
+    GATE_DISCIPLINE_MATRIX,
+    evaluate_table10_triggers,
+)
+from npi_decision import _num, decide_gate, extract_json_object, parse_discipline_result
 
 load_dotenv()
 
-PROJECT_ENDPOINT = os.environ["AZURE_AI_PROJECT_ENDPOINT"]
-DISCIPLINE_AGENTS = ["SE", "PM", "PMO", "QA", "ENG", "CM"]
 GATER_AGENT_NAME = "GATER"
+RATE_LIMIT_BACKOFF_SECONDS = (20, 40, 65, 90)
+SE_COMPACT_ROW_THRESHOLD = 25
 
-GATE_DISCIPLINE_MATRIX = {
-    "ERR":  {"PM": "F", "SE": "F", "PMO": "F", "QA": "F", "CM": "AR", "ENG": "AR"},  # guide Table 2: ENG/CM are AR at ERR
-    "SRR":  {"PM": "F", "SE": "F", "PMO": "F", "QA": "F", "CM": "AR", "ENG": "AR"},
-    "PDRR": {"PM": "F", "SE": "F", "PMO": "F", "QA": "F", "CM": "F",  "ENG": "AR"},
-    "CDRR": {"PM": "F", "SE": "F", "PMO": "F", "QA": "F", "CM": "F",  "ENG": "F"},
-    "DDRR": {"PM": "F", "SE": "F", "PMO": "F", "QA": "F", "CM": "F",  "ENG": "F"},
-    "TRR":  {"PM": "F", "SE": "F", "PMO": "F", "QA": "F", "CM": "F",  "ENG": "F"},
-    "PRR":  {"PM": "F", "SE": "AR","PMO": "F", "QA": "F", "CM": "F",  "ENG": "F"},
-}
+_credential = None
 
-credential = AzureCliCredential()
 
+def _get_endpoint() -> str:
+    endpoint = os.environ.get("AZURE_AI_PROJECT_ENDPOINT", "").strip()
+    if not endpoint:
+        raise RuntimeError(
+            "AZURE_AI_PROJECT_ENDPOINT is not configured. Copy .env.example to .env and set your Foundry project endpoint."
+        )
+    return endpoint
+
+
+def _get_credential():
+    global _credential
+    if _credential is None:
+        from azure.identity import AzureCliCredential
+        _credential = AzureCliCredential()
+    return _credential
 
 def get_relevant_agents(gate_name: str, contract: dict, selected_agents: list[str] | None = None) -> tuple[list[str], dict[str, str]]:
     """
@@ -53,14 +60,19 @@ def get_relevant_agents(gate_name: str, contract: dict, selected_agents: list[st
         }
         return to_run, skipped_reasons
 
-    # Otherwise, apply automatic NPI 5.04 Gate-Aware Routing:
+    # Otherwise, apply automatic NPI 5.04 Table 4 / Tables 5-8 Gate-Aware Routing:
     deliverables = contract.get("deliverables", [])
     active_disciplines_in_excel = {
         str(d.get("Discipline", "")).upper().strip()
         for d in deliverables
         if str(d.get("Gate", gate_key)).upper().strip() == gate_key
     }
-    sw_hours = float(contract.get("project_metadata", {}).get("SW_Work_Hours", 0) or 0)
+    triggers = evaluate_table10_triggers(contract.get("project_metadata", {}))
+    eng_trigger_met = (
+        triggers["sw_ge_1800_hrs"]
+        or triggers["electronics_ge_1800_hrs"]
+        or triggers["mechanical_ge_1800_hrs"]
+    )
 
     to_run = []
     skipped_reasons = {}
@@ -69,19 +81,38 @@ def get_relevant_agents(gate_name: str, contract: dict, selected_agents: list[st
         if role_type == "F":
             to_run.append(disc)
         elif role_type == "AR":
-            if disc in active_disciplines_in_excel or (disc == "ENG" and sw_hours > 1800):
+            if disc in active_disciplines_in_excel or (disc == "ENG" and eng_trigger_met):
                 to_run.append(disc)
             else:
-                skipped_reasons[disc] = f"Not required (N/A) for gate {gate_key} under project tailoring."
+                skipped_reasons[disc] = f"Not required (AR/N/A) for gate {gate_key} under NPI 5.04 Table 4 & project tailoring."
 
     return to_run, skipped_reasons
 
 
-def invoke_single_agent(agent_name: str, prompt: str, max_retries: int = 3) -> dict:
-    """Invokes a Foundry agent by name with automatic retry on 429 rate-limit errors."""
+def _is_retryable_error(err_str: str) -> bool:
+    low = err_str.lower()
+    return (
+        "429" in err_str
+        or "rate limit" in low
+        or "too many requests" in low
+        or "503" in err_str
+        or "502" in err_str
+        or "504" in err_str
+        or "timed out" in low
+        or "timeout" in low
+    )
+
+
+def invoke_single_agent(agent_name: str, prompt: str, max_retries: int = 5) -> dict:
+    """Invokes a Foundry agent by name with TPM-window backoff on 429 / transient errors."""
+    from azure.ai.projects import AIProjectClient
+
+    endpoint = _get_endpoint()
+    cred = _get_credential()
+
     for attempt in range(1, max_retries + 1):
         try:
-            with AIProjectClient(endpoint=PROJECT_ENDPOINT, credential=credential) as project_client:
+            with AIProjectClient(endpoint=endpoint, credential=cred) as project_client:
                 openai_client = project_client.get_openai_client()
                 response = openai_client.responses.create(
                     input=prompt,
@@ -98,9 +129,11 @@ def invoke_single_agent(agent_name: str, prompt: str, max_retries: int = 3) -> d
                 }
         except Exception as e:
             err_str = str(e)
-            if "429" in err_str and attempt < max_retries:
-                wait_sec = 15 * attempt
-                print(f"   [Rate Limit 429] {agent_name} waiting {wait_sec}s before retry ({attempt}/{max_retries})...")
+            if _is_retryable_error(err_str) and attempt < max_retries:
+                idx = min(attempt - 1, len(RATE_LIMIT_BACKOFF_SECONDS) - 1)
+                wait_sec = RATE_LIMIT_BACKOFF_SECONDS[idx] if "429" in err_str or "rate limit" in err_str.lower() else min(10 * attempt, 30)
+                kind = "Rate Limit 429" if ("429" in err_str or "rate limit" in err_str.lower()) else "Transient Error"
+                print(f"   [{kind}] {agent_name} waiting {wait_sec}s before retry ({attempt}/{max_retries})...")
                 time.sleep(wait_sec)
                 continue
             return {
@@ -110,12 +143,92 @@ def invoke_single_agent(agent_name: str, prompt: str, max_retries: int = 3) -> d
             }
 
 
+def _compact_rows(rows: list[dict], drop_keys: tuple[str, ...] = ()) -> list[dict]:
+    """Drops empty-string, None, and redundant constant keys to reduce prompt token usage."""
+    drop = {k.lower() for k in drop_keys}
+    return [
+        {k: v for k, v in r.items() if v != "" and v is not None and k.lower() not in drop}
+        for r in (rows or [])
+    ]
+
+
+def _filter_rows_by_gate(rows: list[dict], target_gate: str) -> list[dict]:
+    """Filters rows to target_gate only when the sheet carries a non-empty Gate column."""
+    if not rows:
+        return []
+    if any(str(r.get("Gate", "")).strip() for r in rows):
+        return [r for r in rows if not str(r.get("Gate", "")).strip() or str(r.get("Gate", "")).upper().strip() == target_gate]
+    return rows
+
+
+def _filter_extra_sheets_for_discipline(extra_sheets: dict, discipline: str, target_gate: str) -> dict:
+    """Routes unmapped sheets only to disciplines that need them (prevents TPM bloat)."""
+    keywords_by_disc = {
+        "ENG": ("eng", "sw", "hw", "design", "test", "verif", "defect"),
+        "SE":  ("verif", "req", "trace", "icd", "sys", "budget"),
+        "QA":  ("verif", "qa", "quality", "audit", "ncr", "fracas", "test"),
+    }
+    kws = keywords_by_disc.get(discipline, ())
+    if not kws:
+        return {}
+    selected = {}
+    for name, rows in (extra_sheets or {}).items():
+        if any(k in name.lower() for k in kws):
+            filtered = _compact_rows(_filter_rows_by_gate(rows, target_gate))
+            if filtered:
+                selected[name] = filtered
+    return selected
+
+
+def _slim_se_engineering_data(se_data: dict, target_gate: str) -> dict:
+    """Keeps all deterministic facts plus gate-scoped / actionable requirement rows for SE."""
+    reqs = _filter_rows_by_gate(se_data.get("requirements", []) or [], target_gate)
+    det = se_data.get("deterministic_checks", {}) or {}
+    if len(reqs) <= SE_COMPACT_ROW_THRESHOLD:
+        return {
+            "total_requirements_in_scope": len(reqs),
+            "requirements": _compact_rows(reqs, drop_keys=("Project_ID", "Gate")),
+            "deterministic_checks": det,
+        }
+
+    open_tbd_ids = {str(x) for x in (det.get("open_tbd_ids") or [])}
+    clean_statuses = {"approved", "baseline", "baselined", "closed", "verified", "allocated", "calculated"}
+    actionable = []
+    for r in reqs:
+        rid = str(r.get("Req_ID", ""))
+        status = str(r.get("Status", "")).strip().lower()
+        row_text = " ".join(str(v).upper() for v in r.values())
+        link = str(r.get("Test_Procedure_Linked", "")).upper()
+        open_tbd_flag = _num(r.get("Open_TBD")) or 0
+        is_flagged = (
+            rid in open_tbd_ids
+            or open_tbd_flag > 0
+            or "TBD" in row_text
+            or "TBR" in row_text
+            or "SYSTEM CONSTRAINT" in row_text
+            or "MISSING" in link
+            or (status and status not in clean_statuses)
+            or (r.get("Open_Review_Comments") not in ("", None, 0, "0"))
+            or (_num(r.get("Allocated_Weight_Kg")) or 0) > 0
+        )
+        if is_flagged:
+            actionable.append(r)
+
+    return {
+        "total_requirements_in_scope": len(reqs),
+        "omitted_clean_requirements_count": len(reqs) - len(actionable),
+        "note": "Only flagged/constraint/weight-budget/non-approved rows are listed; exact totals/TBD IDs are in deterministic_checks.",
+        "requirements": _compact_rows(actionable, drop_keys=("Project_ID", "Gate")),
+        "deterministic_checks": det,
+    }
+
+
 def build_discipline_prompt(discipline: str, contract: dict) -> str:
-    """Packages the relevant slice of the input contract for each discipline agent, filtered by gate & discipline."""
+    """Packages a slim, gate- and discipline-scoped slice of the input contract."""
     target_gate = contract["target_gate"].upper().strip()
     all_deliverables = contract.get("deliverables", [])
 
-# 1. Filter by Gate if a 'Gate' column exists in the Excel sheet
+    # 1. Filter by Gate if a 'Gate' column exists in the Excel sheet
     has_gate_col = any("Gate" in d and str(d.get("Gate", "")).strip() for d in all_deliverables)
     gate_deliverables = (
         [d for d in all_deliverables if str(d.get("Gate", "")).upper().strip() == target_gate]
@@ -131,37 +244,49 @@ def build_discipline_prompt(discipline: str, contract: dict) -> str:
         "which belong to later gates (DDRR/EMRR/FMRR/TRR/DCR). SDD and HDP are non-mandatory (guide Table 10) and must not fail any gate by themselves."
     )
 
+    compact_meta = {k: v for k, v in (contract.get("project_metadata") or {}).items() if v != "" and v is not None}
+
     base_payload = {
         "mode": "Review",
         "target_gate": target_gate,
         "your_primary_discipline": discipline,
         "lifecycle_guidance": gate_phase_rules,
-        "project_metadata": contract["project_metadata"],
-        "gate_deliverables": gate_deliverables,
+        "project_metadata": compact_meta,
+        "gate_deliverables": _compact_rows(gate_deliverables, drop_keys=("Project_ID", "Gate")),
         # Code-computed facts (sums, TBD ids, metadata indicators). Agents must
         # cite these verbatim and must NOT recompute them or claim them missing.
         "deterministic_facts": contract.get("deterministic_checks", {}),
     }
 
-    if contract.get("additional_unmapped_sheets"):
-        base_payload["additional_sheets"] = contract["additional_unmapped_sheets"]
+    extra_for_disc = _filter_extra_sheets_for_discipline(
+        contract.get("additional_unmapped_sheets", {}), discipline, target_gate
+    )
+    if extra_for_disc:
+        base_payload["additional_sheets"] = extra_for_disc
 
     if discipline == "SE":
-        base_payload["se_engineering_data"] = contract.get("se_engineering_data", {})
+        base_payload["se_engineering_data"] = _slim_se_engineering_data(
+            contract.get("se_engineering_data", {}), target_gate
+        )
     elif discipline == "PMO":
-        base_payload["pmo_schedule_budget"] = contract.get("pmo_schedule_budget", [])
+        base_payload["pmo_schedule_budget"] = _compact_rows(
+            _filter_rows_by_gate(contract.get("pmo_schedule_budget", []), target_gate)
+        )
     elif discipline == "QA":
-        base_payload["qa_audits_and_ncrs"] = contract.get("qa_audits_and_ncrs", [])
-        base_payload["pmo_schedule_budget"] = contract.get("pmo_schedule_budget", [])
+        base_payload["qa_audits_and_ncrs"] = _compact_rows(
+            _filter_rows_by_gate(contract.get("qa_audits_and_ncrs", []), target_gate)
+        )
     elif discipline == "CM":
-        base_payload["cm_configuration_data"] = contract.get("cm_configuration_data", [])
+        base_payload["cm_configuration_data"] = _compact_rows(
+            _filter_rows_by_gate(contract.get("cm_configuration_data", []), target_gate)
+        )
 
     severity_rubric = (
         "SEVERITY & EVIDENCE RUBRIC (binding): "
         "(1) Every finding MUST cite evidence from deterministic_facts, gate_deliverables, or project_metadata (exact IDs/values). "
         "Never recompute sums/counts that deterministic_facts already provides, and never claim a value is missing if it appears there or in project_metadata. "
         "(2) Severity: Critical = blocking only (Mandatory_IAI/Mandatory_Project deliverable missing/not approved/not CM-released, safety block, FRACAS critical, system budget limit exceeded). "
-        "Major = Mandatory_Conditional gaps when triggered (e.g. SW>1800h), open major NCR, PPQA not done, critical-path delay. "
+        "Major = Mandatory_Conditional gaps when triggered (Table 10: SW/EL/MECH >=1800h, ILS, Aviation Certif), open major NCR, PPQA not done, critical-path delay. "
         "Minor = Non-Mandatory items, timing-only issues (e.g. quality table <7 days but submitted), minor TBDs with a closure path. "
         "(3) Verdict mapping: 'pass' if no Critical/Major findings (Minor findings allowed); 'fail' only if a Critical or Major finding exists in YOUR discipline; "
         "'insufficient information' only if a required input is truly absent. "
@@ -174,18 +299,13 @@ def build_discipline_prompt(discipline: str, contract: dict) -> str:
         f"Write all findings and descriptions strictly in English.\n"
         f"{severity_rubric}\n"
         f"Analyze the following standardized project input contract and return ONLY your Uniform Response Contract JSON:\n\n"
-        f"{json.dumps(base_payload, indent=2, ensure_ascii=False)}"
+        f"{json.dumps(base_payload, ensure_ascii=False, separators=(',', ':'))}"
     )
 
 
 def _extract_json_block(text: str) -> dict:
     """Safely extracts the FIRST valid JSON object from model output, ignoring duplicates."""
-    start = text.find("{")
-    if start == -1:
-        raise ValueError("No JSON object found in response")
-    decoder = json.JSONDecoder()
-    obj, _ = decoder.raw_decode(text, start)
-    return obj
+    return extract_json_object(text)
 
 
 def run_gate_audit(
@@ -193,6 +313,8 @@ def run_gate_audit(
     gate_name: str = "DDRR",
     selected_agents: list[str] | None = None,
     use_llm_rationale: bool = True,
+    max_workers: int = 1,
+    inter_agent_delay_s: float = 0.0,
 ) -> dict:
     """End-to-End: Excel -> Discipline Agents (LLM judgement) -> Deterministic Decision (code)
     -> optional GATER rationale (LLM narration only; cannot override the code decision)."""
@@ -203,7 +325,8 @@ def run_gate_audit(
     agents_to_run, skipped_reasons = get_relevant_agents(gate_name, contract, selected_agents)
     is_partial_scope = bool(selected_agents)
 
-    print(f"[2/3] Running {agents_to_run} agents (throttled to stay within student TPM quota)...")
+    exec_mode = "sequential" if max_workers <= 1 else f"parallel (max_workers={max_workers})"
+    print(f"[2/3] Running {agents_to_run} agents ({exec_mode} to stay within TPM quota)...")
     if skipped_reasons:
         print(f"      Skipped agents: {list(skipped_reasons.keys())}")
 
@@ -216,21 +339,30 @@ def run_gate_audit(
         for disc, reason in skipped_reasons.items()
     }
 
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        futures = {
-            executor.submit(
-                invoke_single_agent,
-                disc,
-                build_discipline_prompt(disc, contract),
-            ): disc
-            for disc in agents_to_run
-        }
-        for future in as_completed(futures):
-            disc = futures[future]
-            res = future.result()
+    if max_workers <= 1:
+        for idx, disc in enumerate(agents_to_run):
+            if idx > 0 and inter_agent_delay_s > 0:
+                time.sleep(inter_agent_delay_s)
+            res = invoke_single_agent(disc, build_discipline_prompt(disc, contract))
             discipline_results[disc] = res
             status_msg = f"ERROR: {res['error']}" if "error" in res else "completed"
             print(f"   -> {disc}: {status_msg}")
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = {
+                executor.submit(
+                    invoke_single_agent,
+                    disc,
+                    build_discipline_prompt(disc, contract),
+                ): disc
+                for disc in agents_to_run
+            }
+            for future in as_completed(futures):
+                disc = futures[future]
+                res = future.result()
+                discipline_results[disc] = res
+                status_msg = f"ERROR: {res['error']}" if "error" in res else "completed"
+                print(f"   -> {disc}: {status_msg}")
 
     # Format-repair retry: LLM output format drifts nondeterministically; if a
     # discipline response has no parseable verdict, re-ask once with an explicit
@@ -250,9 +382,12 @@ def run_gate_audit(
               "No prose outside the JSON."
         )
         repaired = invoke_single_agent(disc, repair_prompt)
-        if parse_discipline_result(disc, repaired)["verdict"] != "unknown":
+        repaired_parsed = parse_discipline_result(disc, repaired)
+        if not repaired.get("error") and repaired_parsed["verdict"] != "unknown":
             discipline_results[disc] = repaired
             print(f"   -> {disc}: format repaired")
+        elif repaired.get("error"):
+            print(f"   -> {disc}: format repair failed with API error: {repaired['error']}")
         else:
             print(f"   -> {disc}: format repair failed (will be treated as insufficient information)")
 
@@ -366,6 +501,9 @@ if __name__ == "__main__":
         gate = sys.argv[2] if len(sys.argv) > 2 else "DDRR"
         agents_arg = sys.argv[3].split(",") if len(sys.argv) > 3 else None
     else:
+        import tkinter as tk
+        from tkinter import filedialog
+
         root = tk.Tk()
         root.withdraw()
         excel_file = filedialog.askopenfilename(

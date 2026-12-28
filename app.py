@@ -1,4 +1,6 @@
+import hashlib
 import json
+import os
 import re
 import tempfile
 from pathlib import Path
@@ -7,50 +9,22 @@ import pandas as pd
 import streamlit as st
 
 from excel_adapter import parse_excel_to_npi_contract
+from npi_constants import (
+    ALL_GATE_ENTRIES,
+    GATE_LABELS,
+    GATE_ORDER,
+    LIFECYCLE_MODELS,
+)
 from npi_decision import decide_gate
 from npi_orchestrator import DISCIPLINE_AGENTS, run_gate_audit
 from npi_tailoring import export_tailoring_plan_to_excel, invoke_tailoring_agent
 
 REPO_ROOT = Path(__file__).resolve().parent
-CENTRAL_GATES = [
-    ("PDC", "Proposal Delivery Confirmation"),
-    ("ERR", "Evaluation Readiness"),
-    ("PDRR", "Preliminary Design Readiness"),
-    ("CDRR", "Critical Design Readiness (internal)"),
-    ("DDRR", "Detailed Design Readiness"),
-    ("EMRR", "Engineering Model Readiness"),
-    ("FMRR", "Flight Model Readiness"),
-    ("TRR", "Test Readiness"),
-    ("DCR", "Development Completion"),
-    ("PRR", "Production Readiness"),
-    ("SPR", "Serial Production Readiness"),
-    ("ST", "Service Tag"),
-    ("COD", "Completion of Delivery"),
-    ("CSR", "Customer Service Readiness"),
-]
-GATE_NAME_RE = re.compile(r"_(PDC|ERR|PDRR|CDRR|DDRR|EMRR|FMRR|TRR|DCR|PRR|SPR|ST|COD|CSR)_")
-GATE_ORDER = [g for g, _ in CENTRAL_GATES]
+CENTRAL_GATES = [(code, name) for code, name, _ in ALL_GATE_ENTRIES]
+GATE_NAME_RE = re.compile(r"_(" + "|".join(sorted(GATE_ORDER, key=len, reverse=True)) + r")_")
 
-# Reference list of ALL possible gates (shown below the project roadmap, not in it)
-ALL_GATE_REFERENCE = [
-    ("PDC", "Proposal Delivery Confirmation", "אישור ההצעה — כניסה להתנעה (Initiation)"),
-    ("ERR", "Evaluation Readiness Review", "מוכנות לאוולואציה — Tailoring, ‏PMP/SEMP, צוות IPT"),
-    ("PDRR", "Preliminary Design Readiness", "מוכנות לתיכון מוקדם — ארכיטקטורה ראשונית, SRS/ICD ב־P"),
-    ("CDRR", "Critical Design Readiness (internal)", "מוכנות לתיכון קריטי (פנימי) — תכן מפורט מתקדם, SDD"),
-    ("DDRR", "Detailed Design Readiness", "מוכנות לתיכון מפורט — SRS סופי, SDP, תקציבי הנדסה מאוזנים"),
-    ("EMRR", "Engineering Model Readiness", "מוכנות לשילובים ובניית דגם הנדסי (EM)"),
-    ("FMRR", "Flight Model Readiness", "מוכנות לשילובים ובניית דגם מבצעי/טיסה (FM)"),
-    ("TRR", "Test Readiness Review", "מוכנות לניסויים — STP, עקיבות דרישות־לניסוי, בטיחות, FRACAS"),
-    ("DCR", "Development Completion", "סיום פיתוח — השלמת הכנות לייצור, תיק מוצר/ייצור"),
-    ("PRR", "Production Readiness", "מוכנות לייצור ראש סדרה"),
-    ("SPR", "Serial Production Readiness", "מוכנות לייצור המנה הסדרתית"),
-    ("PA", "Proposal Approval (BTP, Ch.8)", "BTP: אישור הצעה — כניסה להתנעה"),
-    ("PORR", "Planning & Organization Readiness (BTP)", "BTP: התארגנות לייצור — שלמות TDP, מוכנות ספקים וכלים"),
-    ("FPRR", "First Production Readiness (BTP)", "BTP: מוכנות לייצור ראשון (מקביל PRR)"),
-    ("ST", "Service Tag", "תג שמיש — מעבר לשירות לקוח"),
-    ("COD", "Completion of Delivery", "השלמת מסירה — מעבר לתמיכת אחריות"),
-    ("CSR", "Customer Service Readiness", "מוכנות לשירות לקוח / ליווי בתקופת האחריות"),
-]
+# Reference list of ALL possible gates (Table 2 + Ch. 5-8 lifecycles + internal/legacy)
+ALL_GATE_REFERENCE = ALL_GATE_ENTRIES
 
 
 # ------------------------------------------------------------------ helpers
@@ -103,21 +77,13 @@ def format_verdict_for_clipboard(report: dict) -> str:
 
 
 def render_copy_verdict_button(text_to_copy: str):
-    """Native browser one-click Copy-to-Clipboard button."""
-    escaped_json = json.dumps(text_to_copy)
+    """Native browser one-click Copy-to-Clipboard button (safe against quotes/HTML)."""
+    # Escape '<' so '</script>' in untrusted Excel/LLM text can never close the tag.
+    safe_json = json.dumps(text_to_copy, ensure_ascii=False).replace("<", "\\u003c")
     html_code = f"""
     <div style="margin: 8px 0;">
-        <button id="copy-btn" onclick='
-            navigator.clipboard.writeText({escaped_json}).then(() => {{
-                const btn = document.getElementById("copy-btn");
-                btn.innerText = "✅ Verdict Copied to Clipboard!";
-                btn.style.backgroundColor = "#198754";
-                setTimeout(() => {{
-                    btn.innerText = "📋 Copy Full Verdict to Clipboard";
-                    btn.style.backgroundColor = "#1f4e78";
-                }}, 2500);
-            }});
-        ' style="
+        <script type="application/json" id="verdict-payload">{safe_json}</script>
+        <button id="copy-btn" type="button" style="
             background-color: #1f4e78;
             color: white;
             border: none;
@@ -131,9 +97,88 @@ def render_copy_verdict_button(text_to_copy: str):
         ">
             📋 Copy Full Verdict to Clipboard
         </button>
+        <script>
+            document.getElementById("copy-btn").addEventListener("click", () => {{
+                const payload = JSON.parse(document.getElementById("verdict-payload").textContent);
+                navigator.clipboard.writeText(payload).then(() => {{
+                    const btn = document.getElementById("copy-btn");
+                    btn.innerText = "✅ Verdict Copied to Clipboard!";
+                    btn.style.backgroundColor = "#198754";
+                    setTimeout(() => {{
+                        btn.innerText = "📋 Copy Full Verdict to Clipboard";
+                        btn.style.backgroundColor = "#1f4e78";
+                    }}, 2500);
+                }});
+            }});
+        </script>
     </div>
     """
     st.iframe(html_code, height=52)
+
+
+def _get_uploaded_temp_path(uploaded_file, state_key: str) -> str:
+    """Persist an uploaded file to a single reusable temp path keyed by content hash."""
+    data = uploaded_file.getvalue()
+    digest = hashlib.sha256(data).hexdigest()
+    cached = st.session_state.get(state_key)
+    if cached and cached.get("digest") == digest and os.path.exists(cached.get("path", "")):
+        return cached["path"]
+    if cached and cached.get("path") and os.path.exists(cached["path"]):
+        try:
+            os.unlink(cached["path"])
+        except OSError:
+            pass
+    suffix = Path(uploaded_file.name).suffix
+    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+        tmp.write(data)
+        tmp_path = tmp.name
+    st.session_state[state_key] = {"digest": digest, "path": tmp_path}
+    return tmp_path
+
+
+@st.cache_data(show_spinner=False)
+def _parse_contract_cached(path_str: str, mtime_ns: int, gate: str) -> dict:
+    """Cache parsed Excel contracts across Streamlit reruns (invalidated on file mtime)."""
+    return parse_excel_to_npi_contract(path_str, gate_name=gate)
+
+
+def _parse_contract_for_path(path: Path, gate: str) -> dict:
+    mtime_ns = path.stat().st_mtime_ns
+    return _parse_contract_cached(str(path), mtime_ns, gate)
+
+
+def _render_reprocess_uploader(seq: dict, pid: str, gate_cur: str, fname_cur: str) -> None:
+    """Shared corrected-file uploader & re-process flow for ORANGE/RED stopped gates."""
+    _attempt = seq["attempts"].get(fname_cur, 0)
+    fixed_file = st.file_uploader(
+        "Upload corrected deliverables file for this gate (.xlsx)",
+        type=["xlsx", "xls"],
+        key=f"corrected_{pid}_{fname_cur}_{_attempt}",
+    )
+    if fixed_file is not None and st.button(
+        "🔄 Re-process corrected input",
+        key=f"seq_reprocess_{pid}_{fname_cur}_{_attempt}",
+    ):
+        tmp_path = None
+        reprocess_ok = False
+        try:
+            with tempfile.NamedTemporaryFile(delete=False, suffix=Path(fixed_file.name).suffix) as _tmp:
+                _tmp.write(fixed_file.getvalue())
+                tmp_path = _tmp.name
+            with st.spinner(f"Re-processing corrected input for gate **{gate_cur}**..."):
+                seq["results"][fname_cur] = run_gate_audit(tmp_path, gate_name=gate_cur)
+                reprocess_ok = True
+        except Exception as _e:
+            st.error(f"Re-processing failed: {_e}")
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+        if reprocess_ok:
+            seq["attempts"][fname_cur] = _attempt + 1
+            st.rerun()
 
 
 def discover_projects() -> list[dict]:
@@ -147,19 +192,16 @@ def discover_projects() -> list[dict]:
         if not case_files:
             continue
         expected = {}
+        project_id = folder.name
         exp_path = cases_dir / "expected_results.json"
         if exp_path.exists():
             try:
-                expected = json.loads(exp_path.read_text(encoding="utf-8")).get("cases", {})
+                exp_payload = json.loads(exp_path.read_text(encoding="utf-8"))
+                expected = exp_payload.get("cases", {})
+                project_id = exp_payload.get("project_id", folder.name)
             except Exception:
                 expected = {}
-        project_id = folder.name
-        exp_file = cases_dir / "expected_results.json"
-        if exp_path.exists():
-            try:
-                project_id = json.loads(exp_path.read_text(encoding="utf-8")).get("project_id", folder.name)
-            except Exception:
-                pass
+                project_id = folder.name
         projects.append({
             "folder": folder,
             "cases_dir": cases_dir,
@@ -208,7 +250,7 @@ def roadmap_gates(project: dict) -> list[tuple[str, str]]:
 
 def deliverables_for_file(path: Path, gate: str) -> list[dict]:
     try:
-        contract = parse_excel_to_npi_contract(str(path), gate_name=gate)
+        contract = _parse_contract_for_path(path, gate)
     except Exception:
         return []
     rows = contract.get("deliverables", []) or []
@@ -223,7 +265,7 @@ def deliverables_for_file(path: Path, gate: str) -> list[dict]:
 
 def evaluate_deterministic(path: Path, gate: str) -> dict:
     """Offline deterministic evaluation (no LLM): facts + decision from code only."""
-    contract = parse_excel_to_npi_contract(str(path), gate_name=gate)
+    contract = _parse_contract_for_path(path, gate)
     decision = decide_gate(contract, {})
     return {"contract": contract, "decision": decision}
 
@@ -339,7 +381,6 @@ with tab_roadmap:
 
         pid = project["project_id"]
         det_key = f"roadmap_det_{pid}"
-        foundry_key = f"roadmap_foundry_{pid}"
         st.subheader(f"🗺️ NPI Roadmap — {pid}")
         st.caption("Approval status per gate from deterministic facts (instant, offline) and/or full Foundry agent runs. Expand a gate to see its deliverables (תוצרים).")
 
@@ -379,7 +420,7 @@ with tab_roadmap:
 
         det_results = st.session_state.get(det_key, {})
         seq = st.session_state.get(seq_key) or {}
-        foundry_results = {**(st.session_state.get(foundry_key, {})), **seq.get("results", {})}
+        foundry_results = seq.get("results", {})
 
         def _worst(statuses: list[str | None]) -> str | None:
             rank = {"RED": 3, "ORANGE": 2, "AMBER": 2, "DARK GREEN": 1, "GREEN": 1,
@@ -418,7 +459,7 @@ with tab_roadmap:
             if st.button("↺ Reset sequential Foundry process"):
                 st.session_state[seq_key] = {"started": False, "results": {}, "current": None, "done": False,
                                               "queue": [], "pos": -1, "attempts": {}, "overrides": []}
-                seq = st.session_state[seq_key]
+                st.rerun()
         if seq.get("done"):
             st.success(f"🏁 Full Foundry process completed for **{pid}** — all queued gates processed "
                        f"({len(seq.get('results', {}))} file(s))."
@@ -486,22 +527,11 @@ with tab_roadmap:
                 if st.button(f"✅ Approve & Continue ({_next_label})", type="primary", key=f"seq_continue_{pid}_{fname_cur}"):
                     with st.spinner("Processing next gate..."):
                         seq_advance(seq)
+                    st.rerun()
             elif cat == "ORANGE":
                 st.warning("Orange — continuation is BLOCKED until you either (a) upload corrected deliverables for this gate and re-process, "
                            "or (b) explicitly override with a conscious human decision.")
-                _attempt = seq["attempts"].get(fname_cur, 0)
-                fixed_file = st.file_uploader("Upload corrected deliverables file for this gate (.xlsx)",
-                                              type=["xlsx", "xls"], key=f"corrected_{pid}_{fname_cur}_{_attempt}")
-                if fixed_file is not None and st.button("🔄 Re-process corrected input", key=f"seq_reprocess_{pid}_{fname_cur}_{_attempt}"):
-                    with tempfile.NamedTemporaryFile(delete=False, suffix=Path(fixed_file.name).suffix) as _tmp:
-                        _tmp.write(fixed_file.getvalue())
-                        _tmp_path = _tmp.name
-                    with st.spinner(f"Re-processing corrected input for gate **{gate_cur}**..."):
-                        try:
-                            seq["results"][fname_cur] = run_gate_audit(_tmp_path, gate_name=gate_cur)
-                        except Exception as _e:
-                            st.error(f"Re-processing failed: {_e}")
-                        seq["attempts"][fname_cur] = _attempt + 1
+                _render_reprocess_uploader(seq, pid, gate_cur, fname_cur)
                 _override_ok = st.checkbox("I consciously approve continuation despite the ORANGE status (human decision)",
                                            key=f"override_{pid}_{fname_cur}")
                 if st.button(f"⚠️ Continue anyway — human override ({_next_label})", disabled=not _override_ok,
@@ -509,22 +539,11 @@ with tab_roadmap:
                     seq["overrides"].append({"gate": gate_cur, "file": fname_cur, "decision": decision_cur})
                     with st.spinner("Processing next gate..."):
                         seq_advance(seq)
+                    st.rerun()
             else:
                 st.error("Red / blocked — you cannot continue to the next gate. Upload a corrected deliverables file for this gate and re-process it; "
                          "continuation unlocks only when the gate turns GREEN (human override is not available for RED).")
-                _attempt = seq["attempts"].get(fname_cur, 0)
-                fixed_file = st.file_uploader("Upload corrected deliverables file for this gate (.xlsx)",
-                                              type=["xlsx", "xls"], key=f"corrected_{pid}_{fname_cur}_{_attempt}")
-                if fixed_file is not None and st.button("🔄 Re-process corrected input", key=f"seq_reprocess_{pid}_{fname_cur}_{_attempt}"):
-                    with tempfile.NamedTemporaryFile(delete=False, suffix=Path(fixed_file.name).suffix) as _tmp:
-                        _tmp.write(fixed_file.getvalue())
-                        _tmp_path = _tmp.name
-                    with st.spinner(f"Re-processing corrected input for gate **{gate_cur}**..."):
-                        try:
-                            seq["results"][fname_cur] = run_gate_audit(_tmp_path, gate_name=gate_cur)
-                        except Exception as _e:
-                            st.error(f"Re-processing failed: {_e}")
-                        seq["attempts"][fname_cur] = _attempt + 1
+                _render_reprocess_uploader(seq, pid, gate_cur, fname_cur)
 
         st.markdown("### 📦 Deliverables & Evaluation per Gate (תוצרים)")
         for gate, label in gates:
@@ -623,16 +642,13 @@ with tab_audit:
             st.info("👈 Choose a project case file (sidebar project) or upload an Excel workbook, then click **Run Gate Audit**.")
         else:
             if source_mode == "Project case file":
-                input_path = str(selected_case)
-                tmp_excel_path = input_path
+                tmp_excel_path = str(selected_case)
             else:
-                with tempfile.NamedTemporaryFile(delete=False, suffix=Path(uploaded_file.name).suffix) as tmp:
-                    tmp.write(uploaded_file.getvalue())
-                    tmp_excel_path = tmp.name
+                tmp_excel_path = _get_uploaded_temp_path(uploaded_file, "audit_uploaded_tmp")
 
             with st.expander("📄 Preview Parsed Excel Contract & Deterministic Checks", expanded=not run_audit_btn):
                 try:
-                    preview_contract = parse_excel_to_npi_contract(tmp_excel_path, gate_name=target_gate)
+                    preview_contract = _parse_contract_for_path(Path(tmp_excel_path), target_gate)
                     m1, m2, m3 = st.columns(3)
                     m1.metric("Project ID", preview_contract["project_metadata"].get("Project_ID", "N/A"))
                     m2.metric("Sheets Found", len(preview_contract["available_sheets"]))
@@ -741,22 +757,25 @@ with tab_audit:
 # =============================================================================
 with tab_tailoring:
     st.subheader("Generate Project-Specific NPI 5.04 Tailoring Plan")
-    st.write("Configure your project parameters below. The Foundry `TAILORING` agent will determine applicable gates (Guide Table 2; BTP projects start from the Chapter 8 baseline and adapt it to scope/risk) and generate a ready-to-use Excel checklist.")
+    st.write("Configure your project parameters below. The Foundry `TAILORING` agent will determine applicable gates across all 5 official NPI 5.04 lifecycle models (Standard, Feasibility, MRO, BTP, Demonstrator) and apply Table 3 & Table 10 thresholds to generate a ready-to-use Excel checklist.")
 
     with st.form("tailoring_form"):
         t_col1, t_col2 = st.columns(2)
         with t_col1:
             t_project_id = st.text_input("Project ID", value="PRJ-2026-NEW-01")
             t_lifecycle = st.selectbox(
-                "Lifecycle / Project Type",
-                options=["Full Development", "Software-Intensive Upgrade", "COTS Integration",
-                         "Rapid Prototype", "Build-to-Print / Serial Production"],
+                "Lifecycle / Project Type (Table 1; Rapid Dev canceled in v5.04)",
+                options=list(LIFECYCLE_MODELS.keys()),
             )
-            t_budget = st.number_input("Estimated Budget (USD)", min_value=0, value=1200000, step=50000)
-        with t_col2:
-            t_sw_hours = st.number_input("Estimated Software Work Hours", min_value=0, value=2400, step=100)
+            t_budget = st.number_input("Estimated Budget / NRE (USD)", min_value=0, value=1200000, step=50000)
             t_has_hw = st.selectbox("Includes Custom Hardware / Manufacturing?", options=["Yes", "No"])
             t_risk = st.selectbox("Overall Project Risk Level", options=["Low", "Medium", "High"], index=1)
+        with t_col2:
+            t_sw_hours = st.number_input("Estimated Software Work Hours (≥1,800 triggers Table 10)", min_value=0, value=2400, step=100)
+            t_el_hours = st.number_input("Estimated Electronics Work Hours (≥1,800 triggers Table 10)", min_value=0, value=0, step=100)
+            t_mech_hours = st.number_input("Estimated Mechanical Work Hours (≥1,800 triggers Table 10)", min_value=0, value=0, step=100)
+            t_ils = st.selectbox("ILS Included in Contract? (Table 10)", options=["No", "Yes"])
+            t_certif = st.selectbox("Aviation Certification / Licensing Required? (Table 10)", options=["No", "Yes"])
 
         t_scope = st.text_input(
             "Project Scope & Engineering Context (discipline, delta-design, production context)",
@@ -772,7 +791,11 @@ with tab_tailoring:
             "Scope_Description": t_scope.strip() or "Standard engineering project per lifecycle model.",
             "Budget_USD": float(t_budget),
             "SW_Work_Hours": float(t_sw_hours),
+            "Electronics_Work_Hours": float(t_el_hours),
+            "Mechanical_Work_Hours": float(t_mech_hours),
             "Includes_Hardware_Manufacturing": t_has_hw,
+            "ILS_In_Contract": t_ils,
+            "Aviation_Licensing_Required": t_certif,
             "Risk_Level": t_risk,
         }
         with st.spinner("Consulting Foundry TAILORING agent per IAI NPI 5.04..."):
@@ -792,6 +815,8 @@ with tab_tailoring:
         plan_json = res["plan_json"]
 
         st.success("✅ Tailoring Plan Generated Successfully!")
+        if plan_json.get("gater_tier"):
+            st.caption(f"**Recommended Gater Tier (Table 3):** `{plan_json['gater_tier']}`")
         st.markdown(f"**Executive Tailoring Rationale:** {plan_json.get('tailoring_summary', '')}")
         if plan_json.get("conditional_triggers"):
             st.markdown(f"**Conditional Triggers:** `{plan_json['conditional_triggers']}`")

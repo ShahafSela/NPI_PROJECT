@@ -1,42 +1,63 @@
 import json
 import os
+import re
 import time
 from pathlib import Path
 import pandas as pd
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from dotenv import load_dotenv
-from azure.identity import AzureCliCredential
-from azure.ai.projects import AIProjectClient
+from npi_constants import (
+    TABLE10_DELIVERABLES,
+    build_lifecycle_baselines_summary,
+    evaluate_table10_triggers,
+)
+from npi_decision import extract_json_object
 
 load_dotenv()
 
-PROJECT_ENDPOINT = os.environ["AZURE_AI_PROJECT_ENDPOINT"]
 TAILORING_AGENT_NAME = "TAILORING"  # Ensure exact match with your Foundry portal agent name
+RATE_LIMIT_BACKOFF_SECONDS = (20, 40, 65, 90)
 
-credential = AzureCliCredential()
+_credential = None
+
+
+def _get_endpoint() -> str:
+    endpoint = os.environ.get("AZURE_AI_PROJECT_ENDPOINT", "").strip()
+    if not endpoint:
+        raise RuntimeError(
+            "AZURE_AI_PROJECT_ENDPOINT is not configured. Copy .env.example to .env and set your Foundry project endpoint."
+        )
+    return endpoint
+
+
+def _get_credential():
+    global _credential
+    if _credential is None:
+        from azure.identity import AzureCliCredential
+        _credential = AzureCliCredential()
+    return _credential
 
 
 def _extract_json_block(text: str) -> dict:
     """Safely extracts the FIRST valid JSON object from model output, ignoring duplicates."""
-    start = text.find("{")
-    if start == -1:
-        raise ValueError("No JSON object found in Tailoring agent response.")
-    decoder = json.JSONDecoder()
-    obj, _ = decoder.raw_decode(text, start)
-    return obj
+    return extract_json_object(text)
 
 
-def invoke_tailoring_agent(project_profile: dict, max_retries: int = 3) -> dict:
-    """Calls the Foundry Tailoring agent using general NPI 5.04 tailoring principles (no hardcoded templates)."""
+def invoke_tailoring_agent(project_profile: dict, max_retries: int = 5) -> dict:
+    """Calls the Foundry Tailoring agent using general NPI 5.04 tailoring principles across all 5 official lifecycles."""
+    computed_triggers = evaluate_table10_triggers(project_profile)
+    lifecycle_baselines = build_lifecycle_baselines_summary()
+
     schema_example = {
         "project_id": project_profile.get("Project_ID", "PRJ-NEW-01"),
-        "lifecycle_model": project_profile.get("Lifecycle_Model", "Custom"),
-        "tailoring_summary": "Executive rationale citing IAI NPI 5.04 Chapter 4 & Appendix B",
+        "lifecycle_model": project_profile.get("Lifecycle_Model", "Standard Development & Production"),
+        "gater_tier": computed_triggers["gater_tier"],
+        "tailoring_summary": "Executive rationale citing IAI NPI 5.04 Ch. 2, 4-8, §10/11, Table 3, Table 10 & Appendix B",
         "applicable_gates": [
             {
-                "Gate": "PDC | ERR | PDRR | DDRR | EMRR | FMRR | TRR | DCR | PRR | SPR  (Table 2 names; BTP projects may instead use Guide Ch.8 gates PA | ERR | PORR | FPRR | SPR | ST | CSR -- never SRR/CDRR)",
+                "Gate": "Standard: PDC|ERR|PDRR|DDRR|EMRR|FMRR|TRR|DCR|PRR|SPR|ST|COD|CSR | Feasibility: ERR|FSRR|FSS | MRO: PA|ERR|PORR|FPRR|SPRR | BTP: PA|ERR|PORR|FPRR|SPR|ST|COD|CSR | Demonstrator: PA|ERR|PDRR|DDRR|DR|PCR",
                 "Status": "Required | Merged | Waived",
-                "Merged_Into_Or_Notes": "e.g., Standalone gate OR Merged with PDRR",
+                "Merged_Into_Or_Notes": "e.g., Standalone gate OR Merged with PORR",
                 "Mandatory_Disciplines": ["PM", "SE", "PMO", "QA"],
                 "AR_Disciplines": ["CM", "ENG"],
                 "Rationale": "Project-specific justification per NPI 5.04",
@@ -49,37 +70,67 @@ def invoke_tailoring_agent(project_profile: dict, max_retries: int = 3) -> dict:
                 "Artifact_ID": "DOC-DDRR-01",
                 "Artifact_Name": "System Requirements Specification (SRS)",
                 "Discipline": "SE",
-                "Mandatory_Type": "Mandatory_IAI | Mandatory_Conditional | Tailored",
-                "Release_Level": "P | U | F",
+                "Mandatory_Type": "Mandatory_IAI | Mandatory_Project | Mandatory_Conditional | Non-Mandatory",
+                "Trigger_Rule": "Always | SW work hours >= 1,800 (Table 10) | ...",
+                "Release_Level": "P | U | F | V",
                 "Artifact_Status": "Planned",
                 "CM_Released": "No",
                 "Peer_Review_Done": "No",
                 "Open_Review_Comments": 0,
-                "Guide_Reference": "NPI 5.04 Sec. 10.2 / Table 10",
+                "Guide_Reference": "NPI 5.04 Table 10 / Ch. 4-8",
+            }
+        ],
+        "conditional_triggers": {
+            "sw_over_1800_hrs": computed_triggers["sw_ge_1800_hrs"],
+            "electronics_over_1800_hrs": computed_triggers["electronics_ge_1800_hrs"],
+            "mechanical_over_1800_hrs": computed_triggers["mechanical_ge_1800_hrs"],
+            "hardware_manufacturing": computed_triggers["hardware_manufacturing"],
+            "aviation_certification": computed_triggers["aviation_certification"],
+            "ils_required": computed_triggers["ils_required"],
+            "standard_npi_mandatory": computed_triggers["standard_npi_mandatory"],
+        },
+        "waivers_requested": [
+            {
+                "item": "<Gate or Deliverable>",
+                "justification": "<Profile-based reason>",
+                "approval_authority": "Gater | Plant_Manager | Division_Manager",
             }
         ],
     }
 
     prompt = (
         "Execute IAI NPI Guide 800.01.02 (Version 5.04) Tailoring in **Planning Mode** for the project profile below.\n"
-        "GENERAL PRINCIPLES (Apply dynamically based on the project's actual characteristics and your NPI 5.04 knowledge base):\n"
+        f"{lifecycle_baselines}\n\n"
+        "PRE-COMPUTED DETERMINISTIC TRIGGERS (cite verbatim; do not recompute):\n"
+        f"{json.dumps(computed_triggers, indent=2, ensure_ascii=False)}\n"
+        "TABLE 10 (p. 75) PROJECT-LEVEL DELIVERABLE LISTS:\n"
+        f"{json.dumps(TABLE10_DELIVERABLES, indent=2, ensure_ascii=False)}\n\n"
+        "GENERAL PRINCIPLES (apply dynamically based on the project's actual characteristics):\n"
         "1. Output ONLY a single valid raw JSON object in English. Do NOT output markdown prose, duplicate JSON blocks, or Hebrew text.\n"
-        "2. Evaluate ALL IAI NPI 5.04 Table 2 gates (PDC, ERR, PDRR, DDRR, EMRR, FMRR, TRR, DCR, PRR, SPR) individually and decide whether each gate should be 'Required', 'Merged', or 'Waived' based on the project's lifecycle, scope, hardware/manufacturing involvement, software workload, and risk level per NPI 5.04 Chapter 4. Use ONLY these gate names (never SRR/CDRR). 'Merged' must name its target gate in Merged_Into_Or_Notes; 'Waived' requires an explicit justification and is forbidden for mandatory stages (Initiation/Evaluation).\n"
-        "3. Populate 'deliverables_plan' ONLY for gates whose status is 'Required' (or the target gate of a 'Merged' pair). Do NOT generate deliverables for 'Waived' gates.\n"
-        "4. Apply NPI 5.04 deterministic rules accurately (e.g., Table 10 threshold: standalone software engineering artifacts like SDP, SDD, STD, STR are mandatory ONLY when SW_Work_Hours > 1800, unless explicitly justified by high software risk).\n"
-        "5. In 'deliverables_plan', the 'Discipline' field MUST be a SINGLE string code from ['SE', 'PM', 'PMO', 'QA', 'ENG', 'CM'] — never combine codes with '|' or commas.\n"
-        "6. Progress Release_Level logically across the project's active gates ('P' Preliminary -> 'U' Updated -> 'F' Final).\n"
-        "7.For every gate marked 'Required', include the core Mandatory_IAI deliverables for ALL Mandatory_Disciplines listed for that gate (e.g., PMP for PM, SRS/SEMP for SE, Schedule/Budget Baseline for PMO, and Deliverables Quality Review Table / QAP for QA), so the generated plan will pass a full gate readiness audit.\n"
-        "9. BTP REFERENCE BASELINE (anchor, not a hard rule): if Lifecycle is Build-to-Print, START from the Ch.8 baseline in your instructions (PA/ERR Required; PORR+FPRR as core production gates; development gates waived; no standalone TRR; CM/QA/PMO center of gravity), then ADAPT it using Scope_Description and Risk_Level (delta design / high risk reintroduces proportional design controls). Justify every deviation from the baseline by its profile characteristic. Never default a pure BTP project to the full-development template (no standalone FMRR/TRR).\n"
-        "8. Follow this exact JSON structure:\n"
+        "2. Select the matching NPI 5.04 lifecycle baseline above and evaluate its gates individually ('Required', 'Merged', or 'Waived'). "
+        "Use ONLY official NPI 5.04 gate codes for the chosen lifecycle (never emit SRR/CDRR). 'Merged' MUST name its target gate in Merged_Into_Or_Notes; "
+        "'Waived' requires an explicit profile-based justification and is forbidden for mandatory stages (Initiation/Evaluation).\n"
+        "3. Populate 'deliverables_plan' ONLY for gates marked 'Required' (or the target gate of a 'Merged' pair). Generate NO deliverables for 'Waived' gates.\n"
+        "4. Apply NPI 5.04 Table 10 (p. 75) & §2.1.6.1 (p. 23) thresholds accurately: SW/Electronics/Mechanical >= 1,800 work-hours (or SW budget >$100K / $50K-$100K tiers), "
+        "plus ILS_In_Contract and Aviation_Licensing_Required. Note: SDD/STD (SW) and HDP (Electronics) are non-mandatory at project level per Table 10.\n"
+        "5. In 'deliverables_plan', 'Discipline' MUST be a SINGLE string code from ['SE', 'PM', 'PMO', 'QA', 'ENG', 'CM'] — never combine codes with '|' or commas.\n"
+        "6. Progress Release_Level logically across active gates ('P' Preliminary -> 'U' Updated -> 'F' Final; 'V' for versioned software releases).\n"
+        "7. For every 'Required' gate, include the core Mandatory_IAI deliverables for ALL Mandatory_Disciplines listed for that gate (e.g., PMP, SEMP/SRS, schedule & budget baseline, CMP, QAP + 7-day Deliverables Quality Review Table, and triggered Table 10 artifacts). Integrate v5.04 knowledge retention & IP protection (שימור ידע וקניין רוחני) checks at Proposal, Evaluation, and Detailed Design.\n"
+        "8. BTP/MRO/Feasibility/Demonstrator baselines are reference anchors (NOT rigid templates): start from the lifecycle's Ch. 5-8 baseline, then adapt to Scope_Description and Risk_Level (e.g., delta-design ECO/ECP, new SW load, high risk, sole-source supplier). Never default a pure BTP project to Full-Development gates (no standalone FMRR/TRR). Justify every deviation in Rationale and tailoring_summary.\n"
+        "9. Follow this exact JSON structure (include conditional_triggers and waivers_requested):\n"
         f"{json.dumps(schema_example, indent=2)}\n\n"
         "Project Profile Input:\n"
         f"{json.dumps(project_profile, indent=2, ensure_ascii=False)}"
     )
 
+    from azure.ai.projects import AIProjectClient
+
+    endpoint = _get_endpoint()
+    cred = _get_credential()
+
     for attempt in range(1, max_retries + 1):
         try:
-            with AIProjectClient(endpoint=PROJECT_ENDPOINT, credential=credential) as project_client:
+            with AIProjectClient(endpoint=endpoint, credential=cred) as project_client:
                 openai_client = project_client.get_openai_client()
                 response = openai_client.responses.create(
                     input=prompt,
@@ -90,11 +141,23 @@ def invoke_tailoring_agent(project_profile: dict, max_retries: int = 3) -> dict:
                         }
                     },
                 )
-                return _extract_json_block(response.output_text)
+                plan = _extract_json_block(response.output_text)
+                plan.setdefault("gater_tier", computed_triggers["gater_tier"])
+                plan.setdefault("conditional_triggers", {
+                    "sw_over_1800_hrs": computed_triggers["sw_ge_1800_hrs"],
+                    "electronics_over_1800_hrs": computed_triggers["electronics_ge_1800_hrs"],
+                    "mechanical_over_1800_hrs": computed_triggers["mechanical_ge_1800_hrs"],
+                    "hardware_manufacturing": computed_triggers["hardware_manufacturing"],
+                    "aviation_certification": computed_triggers["aviation_certification"],
+                    "ils_required": computed_triggers["ils_required"],
+                    "standard_npi_mandatory": computed_triggers["standard_npi_mandatory"],
+                })
+                plan.setdefault("waivers_requested", [])
+                return plan
         except Exception as e:
             err_str = str(e)
-            if "429" in err_str and attempt < max_retries:
-                wait_sec = 15 * attempt
+            if ("429" in err_str or "rate limit" in err_str.lower()) and attempt < max_retries:
+                wait_sec = RATE_LIMIT_BACKOFF_SECONDS[min(attempt - 1, len(RATE_LIMIT_BACKOFF_SECONDS) - 1)]
                 print(f"   [Rate Limit 429] Waiting {wait_sec}s before retry ({attempt}/{max_retries})...")
                 time.sleep(wait_sec)
                 continue
@@ -106,8 +169,9 @@ def export_tailoring_plan_to_excel(project_profile: dict, plan_json: dict, outpu
     out_path = Path(output_dir)
     out_path.mkdir(exist_ok=True)
 
-    project_id = project_profile.get("Project_ID", "PRJ-NEW")
-    file_path = out_path / f"{project_id}_NPI_Tailoring_Plan.xlsx"
+    raw_project_id = str(project_profile.get("Project_ID", "PRJ-NEW")).strip() or "PRJ-NEW"
+    safe_project_id = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_project_id).strip("._-") or "PRJ-NEW"
+    file_path = out_path / f"{safe_project_id}_NPI_Tailoring_Plan.xlsx"
 
     # Sheet 1: Project_Metadata
     meta_row = dict(project_profile)
@@ -182,7 +246,11 @@ def run_tailoring_wizard():
 
     budget_raw = input("Estimated Budget USD [default: 1200000]: ").strip() or "1200000"
     sw_hours_raw = input("Estimated Software Work Hours [default: 2400]: ").strip() or "2400"
+    el_hours_raw = input("Estimated Electronics Work Hours [default: 0]: ").strip() or "0"
+    mech_hours_raw = input("Estimated Mechanical Work Hours [default: 0]: ").strip() or "0"
     has_hw = input("Includes Custom Hardware / Manufacturing? (Yes/No) [default: Yes]: ").strip() or "Yes"
+    ils_req = input("ILS Included in Contract? (Yes/No) [default: No]: ").strip() or "No"
+    certif_req = input("Aviation Licensing / Certification Required? (Yes/No) [default: No]: ").strip() or "No"
     risk_level = input("Overall Project Risk Level (Low / Medium / High) [default: Medium]: ").strip() or "Medium"
 
     profile = {
@@ -191,7 +259,11 @@ def run_tailoring_wizard():
         "Scope_Description": scope_notes or "Standard engineering project per lifecycle model.",
         "Budget_USD": float(budget_raw),
         "SW_Work_Hours": float(sw_hours_raw),
+        "Electronics_Work_Hours": float(el_hours_raw),
+        "Mechanical_Work_Hours": float(mech_hours_raw),
         "Includes_Hardware_Manufacturing": has_hw,
+        "ILS_In_Contract": ils_req,
+        "Aviation_Licensing_Required": certif_req,
         "Risk_Level": risk_level,
     }
 

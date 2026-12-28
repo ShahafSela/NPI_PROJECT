@@ -1,14 +1,36 @@
 import re
 from pathlib import Path
 import pandas as pd
+from npi_constants import QUALITY_TABLE_LEAD_DAYS, evaluate_table10_triggers
 
 
-def _get_sheet_by_keywords(sheets: dict[str, pd.DataFrame], keywords: list[str], used_sheets: set[str]) -> pd.DataFrame:
-    """Finds the first unused sheet matching any keyword (case-insensitive)."""
+def _sheet_matches(name: str, keywords: list[str]) -> bool:
+    """Word/token-boundary aware sheet-name match (splits on _, -, spaces, /)."""
+    name_low = name.lower()
+    tokens = {t for t in re.split(r"[^a-z0-9]+", name_low) if t}
+    for kw in keywords:
+        kw_low = kw.lower()
+        if len(kw_low) <= 3:
+            if kw_low in tokens:
+                return True
+        elif kw_low in name_low:
+            return True
+    return False
+
+
+def _get_sheet_by_keywords(
+    sheets: dict[str, pd.DataFrame],
+    keywords: list[str],
+    used_sheets: set[str],
+    exclude_keywords: list[str] | None = None,
+) -> pd.DataFrame:
+    """Finds the first unused sheet matching any keyword (token-safe, case-insensitive)."""
     for name, df in sheets.items():
         if name in used_sheets:
             continue
-        if any(kw.lower() in name.lower() for kw in keywords):
+        if exclude_keywords and _sheet_matches(name, exclude_keywords):
+            continue
+        if _sheet_matches(name, keywords):
             used_sheets.add(name)
             return df
     return pd.DataFrame()
@@ -61,16 +83,32 @@ def parse_excel_to_npi_contract(excel_path: str, gate_name: str = "DDRR") -> dic
     if not path.exists():
         raise FileNotFoundError(f"Excel file not found: {excel_path}")
 
-    xls = pd.ExcelFile(path)
-    sheets = {name: xls.parse(name) for name in xls.sheet_names}
+    with pd.ExcelFile(path) as xls:
+        sheets = {name: pd.read_excel(xls, sheet_name=name) for name in xls.sheet_names}
     used_sheets: set[str] = set()
 
-    # 1. Flexible Sheet Discovery
-    meta_df = _get_sheet_by_keywords(sheets, ["meta", "project", "info", "overview", "general"], used_sheets)
-    deliv_df = _get_sheet_by_keywords(sheets, ["deliverable", "artifact", "output", "tailoring", "gate"], used_sheets)
-    req_df = _get_sheet_by_keywords(sheets, ["req", "se", "system", "spec", "budget", "weight"], used_sheets)
-    pmo_df = _get_sheet_by_keywords(sheets, ["schedule", "budget", "pmo", "gantt", "milestone", "qm7"], used_sheets)
-    qa_df = _get_sheet_by_keywords(sheets, ["qa", "quality", "audit", "ncr", "review"], used_sheets)
+    # 1. Flexible Sheet Discovery (ordered to avoid cross-sheet collisions,
+    # e.g., "Schedule_Budget_PMO" being stolen by "project" or "budget", or
+    # "CM_Baselines" matching substring "se").
+    non_meta_tokens = [
+        "deliverable", "artifact", "output", "tailoring", "checklist",
+        "schedule", "pmo", "gantt", "milestone", "qm7",
+        "req", "requirement", "spec", "quality", "audit", "ncr", "fracas", "ppqa",
+        "cm", "config", "baseline", "bom", "mantara", "tcs", "eng", "verification",
+    ]
+    meta_df = _get_sheet_by_keywords(sheets, ["metadata", "meta", "overview", "general", "info"], used_sheets)
+    if meta_df.empty:
+        meta_df = _get_sheet_by_keywords(sheets, ["project"], used_sheets, exclude_keywords=non_meta_tokens)
+
+    deliv_df = _get_sheet_by_keywords(sheets, ["deliverable", "artifact", "output", "tailoring", "checklist"], used_sheets)
+    if deliv_df.empty:
+        deliv_df = _get_sheet_by_keywords(sheets, ["gate"], used_sheets, exclude_keywords=["schedule", "pmo", "audit", "quality"])
+
+    pmo_df = _get_sheet_by_keywords(sheets, ["schedule", "pmo", "gantt", "milestone", "qm7", "budget"], used_sheets)
+    req_df = _get_sheet_by_keywords(sheets, ["req", "requirement", "se", "spec", "weight"], used_sheets)
+    if req_df.empty:
+        req_df = _get_sheet_by_keywords(sheets, ["system"], used_sheets)
+    qa_df = _get_sheet_by_keywords(sheets, ["qa", "quality", "audit", "ncr", "fracas", "ppqa", "review"], used_sheets)
     cm_df = _get_sheet_by_keywords(sheets, ["cm", "config", "baseline", "bom", "mantara", "tcs"], used_sheets)
 
     # Preserve any extra/unmatched sheets so zero data is ever lost
@@ -176,11 +214,18 @@ def parse_excel_to_npi_contract(excel_path: str, gate_name: str = "DDRR") -> dic
             else None,
         }
 
+    # 5. PMO, QA, and CM Data (parsed before indicator fallback below)
+    pmo_data = _clean_records(pmo_df)
+    qa_data = _clean_records(qa_df)
+    cm_data = _clean_records(cm_df)
+
     # 4b. Deterministic project-metadata indicators (quality-table timing,
-    # budget/schedule variance, QM7/NCR/waiver/PPQA). Agents must cite these
-    # facts instead of re-deriving or claiming them missing.
-    def _meta_num(candidates):
-        cols = {str(k).strip().lower(): v for k, v in metadata.items()}
+    # budget/schedule variance, QM7/NCR/waiver/PPQA). Primary source is
+    # project_metadata; if absent there, fall back to gate-scoped rows in
+    # PMO/QA sheets so workbooks storing indicators on those sheets are not
+    # silently ignored.
+    def _lookup_num(mapping: dict, candidates: list[str]):
+        cols = {str(k).strip().lower(): v for k, v in (mapping or {}).items()}
         for cand in candidates:
             if cand.lower() in cols:
                 try:
@@ -196,30 +241,91 @@ def parse_excel_to_npi_contract(excel_path: str, gate_name: str = "DDRR") -> dic
                         return None
         return None
 
-    def _meta_str(candidates):
-        cols = {str(k).strip().lower(): v for k, v in metadata.items()}
+    def _lookup_str(mapping: dict, candidates: list[str]):
+        cols = {str(k).strip().lower(): v for k, v in (mapping or {}).items()}
         for cand in candidates:
             if cand.lower() in cols:
-                return str(cols[cand.lower()])
+                val = cols[cand.lower()]
+                return str(val) if val != "" else None
         return None
 
+    def _meta_num(candidates):
+        return _lookup_num(metadata, candidates)
+
+    def _meta_str(candidates):
+        return _lookup_str(metadata, candidates)
+
+    def _gate_rows(records: list[dict]) -> list[dict]:
+        if any(str(r.get("Gate", "")).strip() for r in records):
+            matched = [r for r in records if str(r.get("Gate", "")).upper().strip() == gate_name.upper().strip()]
+            return matched
+        return records
+
+    def _rows_nums(records: list[dict], candidates: list[str]) -> list[float]:
+        vals = []
+        for r in _gate_rows(records):
+            v = _lookup_num(r, candidates)
+            if v is not None:
+                vals.append(v)
+        return vals
+
+    def _rows_strs(records: list[dict], candidates: list[str]) -> list[str]:
+        vals = []
+        for r in _gate_rows(records):
+            v = _lookup_str(r, candidates)
+            if v is not None:
+                vals.append(v)
+        return vals
+
     qdays = _meta_num(["Quality_Table_Submitted_Days_Before_Gate", "Quality_Table_Submitted_Days_Before"])
+    if qdays is None:
+        qvals = _rows_nums(qa_data + pmo_data, ["Quality_Table_Submitted_Days_Before_Gate", "Quality_Table_Submitted_Days_Before"])
+        qdays = min(qvals) if qvals else None
+
+    budget_var = _meta_num(["Budget_Variance_Pct", "Budget_Overrun_Pct"])
+    if budget_var is None:
+        bvals = _rows_nums(pmo_data, ["Budget_Variance_Pct", "Budget_Overrun_Pct"])
+        budget_var = max(bvals) if bvals else None
+
+    sched_var = _meta_num(["Schedule_Variance_Days"])
+    if sched_var is None:
+        svals = _rows_nums(pmo_data, ["Schedule_Variance_Days"])
+        sched_var = max(svals) if svals else None
+
+    qm7 = _meta_num(["Open_Overdue_QM7_Actions", "QM7_Open_Items"])
+    if qm7 is None:
+        q_items = _rows_nums(pmo_data, ["Open_Overdue_QM7_Actions", "QM7_Open_Items"])
+        qm7 = sum(q_items) if q_items else None
+
+    ncrs = _meta_num(["Open_Major_Critical_NCRs", "Open_Critical_NCRs"])
+    if ncrs is None:
+        nvals = _rows_nums(qa_data, ["Open_Major_Critical_NCRs", "Open_Critical_NCRs"])
+        ncrs = sum(nvals) if nvals else None
+
+    waivers = _meta_num(["Unapproved_Waivers"])
+    if waivers is None:
+        wvals = _rows_nums(qa_data, ["Unapproved_Waivers"])
+        waivers = sum(wvals) if wvals else None
+
+    ppqa = _meta_str(["PPQA_Audit_Done"])
+    if ppqa is None:
+        pvals = _rows_strs(qa_data, ["PPQA_Audit_Done"])
+        if pvals:
+            ppqa = "No" if any(v.strip().lower() == "no" for v in pvals) else pvals[0]
+
+    table10_triggers = evaluate_table10_triggers(metadata)
     meta_checks = {
         "quality_table_submitted_days_before_gate": qdays,
-        "quality_table_submitted_late": (qdays < 7) if qdays is not None else None,
-        "budget_variance_pct": _meta_num(["Budget_Variance_Pct"]),
-        "schedule_variance_days": _meta_num(["Schedule_Variance_Days"]),
-        "open_overdue_qm7_actions": _meta_num(["Open_Overdue_QM7_Actions", "QM7_Open_Items"]),
-        "open_major_critical_ncrs": _meta_num(["Open_Major_Critical_NCRs", "Open_Critical_NCRs"]),
-        "unapproved_waivers": _meta_num(["Unapproved_Waivers"]),
-        "ppqa_audit_done": _meta_str(["PPQA_Audit_Done"]),
+        "quality_table_submitted_late": (qdays < QUALITY_TABLE_LEAD_DAYS) if qdays is not None else None,
+        "budget_variance_pct": budget_var,
+        "schedule_variance_days": sched_var,
+        "open_overdue_qm7_actions": qm7,
+        "open_major_critical_ncrs": ncrs,
+        "unapproved_waivers": waivers,
+        "ppqa_audit_done": ppqa,
+        "table10_triggers": table10_triggers,
     }
     deterministic_checks = {**se_summary.get("deterministic_checks", {}), **meta_checks}
-
-    # 5. PMO, QA, and CM Data
-    pmo_data = _clean_records(pmo_df)
-    qa_data = _clean_records(qa_df)
-    cm_data = _clean_records(cm_df)
 
     return {
         "target_gate": gate_name,
@@ -233,6 +339,7 @@ def parse_excel_to_npi_contract(excel_path: str, gate_name: str = "DDRR") -> dic
         "cm_configuration_data": cm_data,
         "additional_unmapped_sheets": extra_sheets,
         "deterministic_checks": deterministic_checks,
+        "table10_triggers": table10_triggers,
     }
 
 
