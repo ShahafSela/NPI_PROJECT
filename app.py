@@ -1,843 +1,590 @@
 import hashlib
+import io
 import json
 import os
 import re
 import tempfile
+import zipfile
+from html import escape
 from pathlib import Path
+from xml.etree import ElementTree
 
 import pandas as pd
 import streamlit as st
+from dotenv import load_dotenv
 
 from excel_adapter import parse_excel_to_npi_contract
-from npi_constants import (
-    ALL_GATE_ENTRIES,
-    GATE_LABELS,
-    GATE_ORDER,
-    LIFECYCLE_MODELS,
-)
-from npi_decision import decide_gate
+from npi_constants import ALL_GATE_ENTRIES, GATE_ORDER, LIFECYCLE_MODELS
+from npi_decision import _num, decide_gate
 from npi_orchestrator import DISCIPLINE_AGENTS, run_gate_audit
-from npi_tailoring import export_tailoring_plan_to_excel, invoke_tailoring_agent
+from npi_tailoring import (
+    export_tailoring_plan_to_excel,
+    extract_project_facts_from_text,
+    invoke_tailoring_agent,
+)
 
-REPO_ROOT = Path(__file__).resolve().parent
-CENTRAL_GATES = [(code, name) for code, name, _ in ALL_GATE_ENTRIES]
-GATE_NAME_RE = re.compile(r"_(" + "|".join(sorted(GATE_ORDER, key=len, reverse=True)) + r")_")
+load_dotenv()
+ROOT = Path(__file__).resolve().parent
+NAMES = {g: n for g, n, _ in ALL_GATE_ENTRIES}
+GATE_RE = re.compile(r"_(" + "|".join(sorted(GATE_ORDER, key=len, reverse=True)) + r")_")
+CHAT_AGENTS = list(DISCIPLINE_AGENTS) + ["GATER", "TAILORING"]
+COLORS = {"GREEN": "#12683f", "ORANGE": "#b85f06", "RED": "#b3261e", "UNKNOWN": "#5b6b82", "NONE": "#ffffff"}
+LABELS = {"GREEN": "Dark green", "ORANGE": "Orange", "RED": "Red", "UNKNOWN": "Insufficient information", "NONE": "Not run"}
+RANK = {"NONE": 0, "GREEN": 1, "UNKNOWN": 2, "ORANGE": 3, "RED": 4}
 
-# Reference list of ALL possible gates (Table 2 + Ch. 5-8 lifecycles + internal/legacy)
-ALL_GATE_REFERENCE = ALL_GATE_ENTRIES
-
-
-# ------------------------------------------------------------------ helpers
-def format_verdict_for_clipboard(report: dict) -> str:
-    """Formats the full verdict into clean, paste-ready plain text."""
-    summary = report.get("summary", {})
-    project_id = report.get("project_id", "N/A")
-    gate = report.get("gate", "N/A")
-    scope = summary.get("audit_scope", "N/A")
-    decision = str(summary.get("final_decision", "UNKNOWN")).upper()
-    evaluated = summary.get("evaluated_agents", report.get("evaluated_agents", []))
-    approved = summary.get("approved_agents", [])
-    rejected = summary.get("rejected_agents", [])
-
-    lines = [
-        "================ IAI NPI 5.04 GATE AUDIT VERDICT ================",
-        f"Project: {project_id} | Gate: {gate}",
-        f"Audit Scope: {scope}",
-        f"Final Decision: {decision}",
-    ]
-    if summary.get("decision_source"):
-        lines.append(f"Decision Source: {summary['decision_source']}")
-    lines.append(f"Evaluated Agents: {', '.join(evaluated) if evaluated else 'None'}")
-    lines.append(f"Approved Agents: {', '.join(approved) if approved else 'None'}")
-
-    basis = summary.get("decision_basis") or []
-    if basis:
-        lines.append("\nDecision Basis (deterministic facts):")
-        for b in basis:
-            lines.append(f"  - {b}")
-
-    if not rejected:
-        lines.append("Non-Approving Agents: None (All evaluated disciplines passed)")
-    else:
-        lines.append("\nNon-Approving Agents & Rejection Reasons:")
-        for item in rejected:
-            agent = item.get("agent", "UNKNOWN")
-            verdict = item.get("verdict", "fail")
-            lines.append(f"- {agent} ({verdict}):")
-            for r in item.get("reasons", []):
-                lines.append(f"    * {r}")
-
-    if summary.get("gater_rationale"):
-        rat = summary["gater_rationale"]
-        if isinstance(rat, dict) and rat.get("rationale"):
-            lines.append(f"\nGATER Rationale: {rat['rationale']}")
-
-    lines.append("=================================================================")
-    return "\n".join(lines)
+st.set_page_config(page_title="NPI Gate Control", page_icon="✈️", layout="wide")
+st.markdown("""<style>
+@import url('https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;700;800&display=swap');
+html,body,.stApp,button,input,textarea{font-family:'Heebo',sans-serif}
+.block-container{padding-top:2.2rem;max-width:1500px}
+.hero{background:#14233b;color:#fff;border-radius:6px;padding:20px 26px;margin-bottom:14px}
+.hero h1{color:#fff;font-size:30px;margin:0;padding:0}.hero p{margin:4px 0 0;color:#c5d0e0}
+.road{border:1px solid #d5dce6;border-radius:10px;background:#f6f8fb;overflow-x:auto;margin:8px 0 14px}
+.road-head{display:flex;justify-content:space-between;background:#14233b;color:#fff;padding:12px 20px;font-weight:700;letter-spacing:.3px}
+.road-head span:last-child{font-weight:500;color:#c5d0e0}
+.chain{display:grid;grid-template-columns:repeat(6,minmax(112px,1fr));row-gap:30px;padding:28px 8px 24px}
+.st-g{text-align:center;position:relative;color:#14233b;padding:0 6px}
+.st-g:not(:nth-child(6n+1))::before{content:"";position:absolute;top:39px;left:calc(-50% + 48px);width:calc(100% - 96px);height:4px;border-radius:2px;background:#b7c2d4}
+.dot{width:82px;height:82px;margin:auto;border-radius:50%;border:4px solid;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:18px;box-shadow:0 0 0 5px #fff,0 6px 14px rgba(20,35,59,.18)}
+.sel .dot{box-shadow:0 0 0 5px #fff,0 0 0 9px #2563eb}
+.nm{font-size:13px;font-weight:600;line-height:1.3;margin-top:14px;min-height:34px}
+.tag{display:inline-block;margin-top:6px;padding:2px 10px;border-radius:999px;font-size:11.5px;font-weight:700;border:1px solid}
+.banner{color:#fff;border-radius:6px;padding:14px 20px;font-size:22px;font-weight:800;margin:8px 0}
+.card{border:1px solid #d5dce6;border-left:6px solid;border-radius:4px;background:#fff;color:#14233b;padding:12px 16px;margin-bottom:10px}
+.card ul{margin:6px 0 0;padding-left:18px}.card li{margin-bottom:4px;line-height:1.5}
+</style>""", unsafe_allow_html=True)
 
 
-def render_copy_verdict_button(text_to_copy: str):
-    """Native browser one-click Copy-to-Clipboard button (safe against quotes/HTML)."""
-    # Escape '<' so '</script>' in untrusted Excel/LLM text can never close the tag.
-    safe_json = json.dumps(text_to_copy, ensure_ascii=False).replace("<", "\\u003c")
-    html_code = f"""
-    <div style="margin: 8px 0;">
-        <script type="application/json" id="verdict-payload">{safe_json}</script>
-        <button id="copy-btn" type="button" style="
-            background-color: #1f4e78;
-            color: white;
-            border: none;
-            padding: 10px 18px;
-            border-radius: 8px;
-            font-family: sans-serif;
-            font-size: 14px;
-            font-weight: 600;
-            cursor: pointer;
-            box-shadow: 0 2px 4px rgba(0,0,0,0.15);
-        ">
-            📋 Copy Full Verdict to Clipboard
-        </button>
-        <script>
-            document.getElementById("copy-btn").addEventListener("click", () => {{
-                const payload = JSON.parse(document.getElementById("verdict-payload").textContent);
-                navigator.clipboard.writeText(payload).then(() => {{
-                    const btn = document.getElementById("copy-btn");
-                    btn.innerText = "✅ Verdict Copied to Clipboard!";
-                    btn.style.backgroundColor = "#198754";
-                    setTimeout(() => {{
-                        btn.innerText = "📋 Copy Full Verdict to Clipboard";
-                        btn.style.backgroundColor = "#1f4e78";
-                    }}, 2500);
-                }});
-            }});
-        </script>
-    </div>
-    """
-    st.iframe(html_code, height=52)
-
-
-def _get_uploaded_temp_path(uploaded_file, state_key: str) -> str:
-    """Persist an uploaded file to a single reusable temp path keyed by content hash."""
-    data = uploaded_file.getvalue()
-    digest = hashlib.sha256(data).hexdigest()
-    cached = st.session_state.get(state_key)
-    if cached and cached.get("digest") == digest and os.path.exists(cached.get("path", "")):
-        return cached["path"]
-    if cached and cached.get("path") and os.path.exists(cached["path"]):
-        try:
-            os.unlink(cached["path"])
-        except OSError:
-            pass
-    suffix = Path(uploaded_file.name).suffix
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        tmp.write(data)
-        tmp_path = tmp.name
-    st.session_state[state_key] = {"digest": digest, "path": tmp_path}
-    return tmp_path
+# ---------------------------------------------------------------- data
+def category(decision):
+    d = str(decision or "").upper()
+    for key, words in (("RED", ["RED"]), ("ORANGE", ["ORANGE", "AMBER", "YELLOW"]), ("GREEN", ["GREEN"])):
+        if any(w in d for w in words):
+            return key
+    return "UNKNOWN" if d else "NONE"
 
 
 @st.cache_data(show_spinner=False)
-def _parse_contract_cached(path_str: str, mtime_ns: int, gate: str) -> dict:
-    """Cache parsed Excel contracts across Streamlit reruns (invalidated on file mtime)."""
-    return parse_excel_to_npi_contract(path_str, gate_name=gate)
+def parse(path, mtime, gate):
+    return parse_excel_to_npi_contract(path, gate_name=gate)
 
 
-def _parse_contract_for_path(path: Path, gate: str) -> dict:
-    mtime_ns = path.stat().st_mtime_ns
-    return _parse_contract_cached(str(path), mtime_ns, gate)
+def contract_of(path, gate):
+    return parse(str(path), Path(path).stat().st_mtime_ns, gate)
 
 
-def _render_reprocess_uploader(seq: dict, pid: str, gate_cur: str, fname_cur: str) -> None:
-    """Shared corrected-file uploader & re-process flow for ORANGE/RED stopped gates."""
-    _attempt = seq["attempts"].get(fname_cur, 0)
-    fixed_file = st.file_uploader(
-        "Upload corrected deliverables file for this gate (.xlsx)",
-        type=["xlsx", "xls"],
-        key=f"corrected_{pid}_{fname_cur}_{_attempt}",
-    )
-    if fixed_file is not None and st.button(
-        "🔄 Re-process corrected input",
-        key=f"seq_reprocess_{pid}_{fname_cur}_{_attempt}",
-    ):
-        tmp_path = None
-        reprocess_ok = False
-        try:
-            with tempfile.NamedTemporaryFile(delete=False, suffix=Path(fixed_file.name).suffix) as _tmp:
-                _tmp.write(fixed_file.getvalue())
-                tmp_path = _tmp.name
-            with st.spinner(f"Re-processing corrected input for gate **{gate_cur}**..."):
-                seq["results"][fname_cur] = run_gate_audit(tmp_path, gate_name=gate_cur)
-                reprocess_ok = True
-        except Exception as _e:
-            st.error(f"Re-processing failed: {_e}")
-        finally:
-            if tmp_path and os.path.exists(tmp_path):
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
-        if reprocess_ok:
-            seq["attempts"][fname_cur] = _attempt + 1
-            st.rerun()
+def save_upload(f):
+    data = f.getvalue()
+    folder = Path(tempfile.gettempdir()) / "npi_ui" / hashlib.sha256(data).hexdigest()[:16]
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / Path(f.name).name
+    if not path.exists():
+        path.write_bytes(data)
+    return path
 
 
-def discover_projects() -> list[dict]:
-    """Find project folders (any repo-root folder containing 05_gate_cases/)."""
-    projects = []
-    for folder in sorted(REPO_ROOT.iterdir(), key=lambda p: p.name.lower()):
-        cases_dir = folder / "05_gate_cases"
-        if not folder.is_dir() or not cases_dir.is_dir():
-            continue
-        case_files = sorted(cases_dir.glob("*.xlsx"))
-        if not case_files:
-            continue
-        expected = {}
-        project_id = folder.name
-        exp_path = cases_dir / "expected_results.json"
-        if exp_path.exists():
+def gates_in(path, expected=None):
+    """Gate from expected_results.json, the file name, or the workbook's Gate column."""
+    g = str((expected or {}).get(path.name, {}).get("gate", "")).split("(")[0].strip().upper()
+    if g in GATE_ORDER:
+        return [g]
+    m = GATE_RE.search(path.name)
+    if m:
+        return [m.group(1)]
+    try:
+        rows = contract_of(path, "DDRR").get("deliverables", [])
+    except Exception as e:
+        st.error(f"Could not read {path.name}: {e}")
+        return []
+    found = {str(r.get("Gate", "")).strip().upper() for r in rows}
+    return [g for g in GATE_ORDER if g in found]
+
+
+def projects():
+    out = {}
+    for folder in sorted(ROOT.iterdir()):
+        cases = folder / "05_gate_cases"
+        files = [f for f in sorted(cases.glob("*.xlsx")) if not f.name.startswith("6_")] if cases.is_dir() else []
+        if files:
             try:
-                exp_payload = json.loads(exp_path.read_text(encoding="utf-8"))
-                expected = exp_payload.get("cases", {})
-                project_id = exp_payload.get("project_id", folder.name)
+                expected = json.loads((cases / "expected_results.json").read_text(encoding="utf-8")).get("cases", {})
             except Exception:
                 expected = {}
-                project_id = folder.name
-        projects.append({
-            "folder": folder,
-            "cases_dir": cases_dir,
-            "case_files": case_files,
-            "expected": expected,
-            "project_id": project_id,
-            "label": f"{project_id} — {folder.name}",
-        })
-    return projects
+            out[folder.name] = (files, expected)
+    return out
 
 
-def gate_of_case(path: Path, expected: dict) -> str | None:
-    entry = expected.get(path.name) or {}
-    gate = str(entry.get("gate", "")).split("(")[0].strip().upper()
-    if gate in {g for g, _ in CENTRAL_GATES}:
-        return gate
-    m = GATE_NAME_RE.search(path.name)
-    return m.group(1) if m else None
+def docx_text(f):
+    """Reads paragraphs (table cells included) straight from the .docx XML, so no extra package is needed."""
+    ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    with zipfile.ZipFile(io.BytesIO(f.getvalue())) as z:
+        root = ElementTree.fromstring(z.read("word/document.xml"))
+    return "\n".join("".join(t.text or "" for t in p.iter(ns + "t")) for p in root.iter(ns + "p")).strip()
 
 
-def roadmap_gates(project: dict) -> list[tuple[str, str]]:
-    """Gate universe: tailoring matrix CSV if present, else central gates —
-    always UNIONED with any gate that has a case file (e.g. CDRR), in lifecycle order."""
-    gate_labels = dict(CENTRAL_GATES)
-    csv_path = project["folder"] / "data" / "tailoring_gates_matrix.csv"
-    ordered: list[str] = []
-    if csv_path.exists():
-        try:
-            df = pd.read_csv(csv_path)
-            for _, row in df.iterrows():
-                g = str(row.get("Gate", "")).strip().upper()
-                if g and g not in ordered:
-                    ordered.append(g)
-        except Exception:
-            ordered = []
-    if not ordered:
-        ordered = [g for g, _ in CENTRAL_GATES]
-    # Union: include every gate present in case files, in lifecycle order.
-    for cf in project["case_files"]:
-        g = gate_of_case(cf, project["expected"])
-        if g and g not in ordered:
-            ordered.append(g)
-    ordered.sort(key=lambda g: GATE_ORDER.index(g) if g in GATE_ORDER else len(GATE_ORDER))
-    return [(g, gate_labels.get(g, g)) for g in ordered]
+# ---------------------------------------------------------------- presentation
+def chain(gates, status, selected):
+    html = ""
+    for g in gates:
+        s = status.get(g, "NONE")
+        ink = "#14233b" if s == "NONE" else "#fff"
+        border = "#8b99ae" if s == "NONE" else COLORS[s]
+        tag = "#5b6b82" if s == "NONE" else COLORS[s]
+        html += (f'<div class="st-g {"sel" if g == selected else ""}"><div class="dot" style="background:{COLORS[s]};border-color:{border};color:{ink}">{escape(g)}</div>'
+                 f'<div class="nm">{escape(NAMES.get(g, g))}</div><span class="tag" style="color:{tag};border-color:{tag}">{LABELS[s]}</span></div>')
+    done = sum(status.get(g, "NONE") != "NONE" for g in gates)
+    st.markdown(f'<div class="road"><div class="road-head"><span>Gate roadmap</span><span>{done} of {len(gates)} gates reviewed</span></div><div class="chain">{html}</div></div>', unsafe_allow_html=True)
 
 
-def deliverables_for_file(path: Path, gate: str) -> list[dict]:
+def card(title, color, items):
+    body = "".join(f"<li>{escape(str(i))}</li>" for i in items)
+    st.markdown(f'<div class="card" style="border-left-color:{color}"><b>{escape(title)}</b><ul>{body}</ul></div>', unsafe_allow_html=True)
+
+
+def copy_button(text, label):
+    payload = json.dumps(text, ensure_ascii=False).replace("<", "\\u003c")
+    st.iframe(f"""<button id="b" style="background:#14233b;color:#fff;border:0;border-radius:4px;padding:8px 14px;cursor:pointer;font:600 13px sans-serif">{escape(label)}</button>
+<script>const b=document.getElementById("b");b.onclick=()=>navigator.clipboard.writeText({payload}).then(()=>{{b.textContent="Copied";setTimeout(()=>b.textContent={json.dumps(label)},2000)}});</script>""", height=52)
+
+
+def to_prose(text):
+    """Agents tuned for audits may still answer in JSON; turn such a reply into readable text."""
+    body = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
+    if not body.startswith(("{", "[")):
+        return text
     try:
-        contract = _parse_contract_for_path(path, gate)
-    except Exception:
-        return []
-    rows = contract.get("deliverables", []) or []
-    has_gate = any(str(r.get("Gate", "")).strip() for r in rows)
-    if has_gate:
-        rows = [r for r in rows if str(r.get("Gate", "")).strip().upper() == gate.upper()]
-    keep = ["Artifact_ID", "Artifact_Name", "Discipline", "Mandatory_Type", "Classification",
-            "Release_Level", "Required_Level", "Artifact_Status", "Status", "CM_Released",
-            "Peer_Review_Done", "Open_Review_Comments"]
-    return [{k: r.get(k, "") for k in keep if k in r} for r in rows]
+        data = json.JSONDecoder().raw_decode(body)[0]
+    except ValueError:
+        return text
 
-
-def evaluate_deterministic(path: Path, gate: str) -> dict:
-    """Offline deterministic evaluation (no LLM): facts + decision from code only."""
-    contract = _parse_contract_for_path(path, gate)
-    decision = decide_gate(contract, {})
-    return {"contract": contract, "decision": decision}
-
-
-def seq_decision_category(report: dict) -> str:
-    """GREEN | ORANGE | RED | OTHER from a run_gate_audit report summary."""
-    d = str((report.get("summary") or {}).get("final_decision", "")).upper()
-    if "GREEN" in d:
-        return "GREEN"
-    if "ORANGE" in d or "AMBER" in d or "YELLOW" in d:
-        return "ORANGE"
-    if "RED" in d:
-        return "RED"
-    return "OTHER"
-
-
-def seq_process_current(seq: dict, gate: str, path: Path) -> None:
-    """Run one gate file through Foundry agents and park it as awaiting review."""
-    report = run_gate_audit(str(path), gate_name=gate)
-    seq["results"][path.name] = report
-    seq["current"] = {"gate": gate, "file": path.name, "path": str(path)}
-    seq["attempts"][path.name] = seq["attempts"].get(path.name, 0) + 1
-
-
-def seq_advance(seq: dict) -> None:
-    """Move past the current gate and process the next file in the queue (or finish)."""
-    seq["pos"] += 1
-    seq["current"] = None
-    if seq["pos"] < len(seq["queue"]):
-        gate, path = seq["queue"][seq["pos"]]
-        seq_process_current(seq, gate, path)
-    else:
-        seq["done"] = True
-
-
-def status_badge(status: str | None) -> str:
-    s = (status or "").upper()
-    if "RED" in s:
-        return "🔴 RED"
-    if "ORANGE" in s or "AMBER" in s:
-        return "🟠 ORANGE"
-    if "GREEN" in s:
-        return "🟢 DARK GREEN"
-    if "INSUFFICIENT" in s:
-        return "⚪ INSUFFICIENT INFORMATION"
-    return "⚪ " + (s or "NO DATA")
-
-
-# ------------------------------------------------------------------ page setup
-st.set_page_config(page_title="IAI NPI 5.04 AI Gate & Tailoring System", page_icon="✈️", layout="wide")
-
-st.markdown(
-    """
-    <style>
-    .verdict-box { padding: 20px; border-radius: 12px; text-align: center; font-size: 26px; font-weight: 800; letter-spacing: 1px; margin-bottom: 16px; }
-    .verdict-green { background-color: #0b5328; color: #ffffff; border: 2px solid #198754; }
-    .verdict-orange { background-color: #b45309; color: #ffffff; border: 2px solid #f59e0b; }
-    .verdict-red { background-color: #991b1b; color: #ffffff; border: 2px solid #ef4444; }
-    .verdict-neutral { background-color: #334155; color: #ffffff; border: 2px solid #64748b; }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
-
-st.title("✈️ IAI NPI 5.04 — Multi-Agent Gate Audit & Tailoring Platform")
-st.caption("Automated Gate Readiness Review & Project Tailoring powered by Microsoft Foundry Agents (NPI Guide 800.01.02 v5.04) • Deterministic decision layer (Code → LLM → Code)")
-
-projects = discover_projects()
-project_labels = [p["label"] for p in projects]
-
-with st.sidebar:
-    st.header("📁 Project Selection")
-    if projects:
-        selected_label = st.selectbox("Select project folder", options=project_labels, index=0)
-        project = next(p for p in projects if p["label"] == selected_label)
-        st.caption(f"**{project['project_id']}**\n\n`{project['folder']}`")
-        st.caption(f"Gate case files: **{len(project['case_files'])}**")
-    else:
-        project = None
-        st.warning("No project folders with 05_gate_cases/ found in repo root. Upload mode still available in the Gate Audit tab.")
-    st.divider()
-    st.caption("Architecture: deterministic facts & decision in code (`npi_decision.py`) → discipline agents provide judgement → GATER provides rationale only.")
-
-tab_roadmap, tab_audit, tab_tailoring = st.tabs([
-    "🗺️ Project Roadmap (Full NPI Process)",
-    "🚦 Gate Audit (Single Gate / Any Input)",
-    "🛠️ NPI Tailoring Generator (Planning Mode)",
-])
-
-# =============================================================================
-# TAB 1: PROJECT ROADMAP
-# =============================================================================
-with tab_roadmap:
-    if project is None:
-        st.info("No project selected/found. Pick a project in the sidebar or use the Gate Audit tab with an uploaded file.")
-    else:
-        # Relevant gates for THIS project = gates that have case files in its
-        # test suite (dynamic per project). Fallback: tailored gate universe.
-        case_files_by_gate: dict[str, list[Path]] = {}
-        for cf in project["case_files"]:
-            if cf.name.startswith("6_"):
+    def lines(v, depth=0):
+        pad = "  " * depth
+        items = v.items() if isinstance(v, dict) else [(None, x) for x in v]
+        out = []
+        for k, x in items:
+            if x in (None, "", [], {}):
                 continue
-            g = gate_of_case(cf, project["expected"])
-            if g:
-                case_files_by_gate.setdefault(g, []).append(cf)
-        case_by_gate = {g: files[0] for g, files in case_files_by_gate.items()}
-        if case_files_by_gate:
-            _labels = dict(CENTRAL_GATES)
-            gates = [(g, _labels.get(g, g)) for g in sorted(
-                case_files_by_gate, key=lambda x: GATE_ORDER.index(x) if x in GATE_ORDER else 99)]
-        else:
-            gates = roadmap_gates(project)
-
-        pid = project["project_id"]
-        det_key = f"roadmap_det_{pid}"
-        st.subheader(f"🗺️ NPI Roadmap — {pid}")
-        st.caption("Approval status per gate from deterministic facts (instant, offline) and/or full Foundry agent runs. Expand a gate to see its deliverables (תוצרים).")
-
-        c1, c2, c3 = st.columns(3)
-        c1.metric("Project", pid)
-        c2.metric("Relevant gates (this project)", len(gates))
-        c3.metric("Gate case files", sum(len(v) for v in case_files_by_gate.values()))
-
-        btn_col1, btn_col2 = st.columns(2)
-        if btn_col1.button("⚡ Run Deterministic Roadmap (no LLM, instant)", use_container_width=True):
-            results = {}
-            for gate, cf in [(g, f) for g, files in case_files_by_gate.items() for f in files]:
-                if cf is None:
-                    continue
-                try:
-                    results[cf.name] = evaluate_deterministic(cf, gate)
-                except Exception as e:
-                    results[cf.name] = {"error": str(e)}
-            st.session_state[det_key] = results
-        seq_key = f"seq_{pid}"
-        if btn_col2.button("🚀 Run Full Foundry Process (sequential — gate by gate, approval required)", use_container_width=True):
-            queue = [(g, f) for g in sorted(case_files_by_gate, key=lambda x: GATE_ORDER.index(x) if x in GATE_ORDER else 99)
-                     for f in sorted(case_files_by_gate[g], key=lambda p: p.name)]
-            seq = {"queue": queue, "pos": -1, "current": None, "results": {},
-                   "attempts": {}, "overrides": [], "done": False, "started": True}
-            st.session_state[seq_key] = seq
-            if queue:
-                seq["pos"] = 0
-                _g, _f = queue[0]
-                with st.spinner(f"Running Foundry agents for gate **{_g}** ({_f.name})..."):
-                    try:
-                        seq_process_current(seq, _g, _f)
-                    except Exception as e:
-                        seq["current"] = {"gate": _g, "file": _f.name, "path": str(_f), "error": str(e)}
+            name = f"**{str(k).replace('_', ' ').capitalize()}:** " if k is not None else ""
+            if isinstance(x, (dict, list)):
+                out += [f"{pad}- {name}".rstrip()] + lines(x, depth + 1)
             else:
-                seq["done"] = True
+                out.append(f"{pad}- {name}{x}")
+        return out
 
-        det_results = st.session_state.get(det_key, {})
-        seq = st.session_state.get(seq_key) or {}
-        foundry_results = seq.get("results", {})
+    return "\n".join(lines(data))
 
-        def _worst(statuses: list[str | None]) -> str | None:
-            rank = {"RED": 3, "ORANGE": 2, "AMBER": 2, "DARK GREEN": 1, "GREEN": 1,
-                    "INSUFFICIENT INFORMATION": 0}
-            vals = [s for s in statuses if s]
-            return max(vals, key=lambda s: rank.get(str(s).upper(), 0)) if vals else None
 
-        roadmap_rows = []
-        for gate, label in gates:
-            files = case_files_by_gate.get(gate, [])
-            det_status = _worst([(det_results.get(f.name) or {}).get("decision", {}).get("final_decision")
-                                 for f in files])
-            foundry_status = _worst([(foundry_results.get(f.name) or {}).get("summary", {}).get("final_decision")
-                                     for f in files])
-            shown = foundry_status or det_status
-            if shown is None and seq.get("started") and not seq.get("done"):
-                shown_label = "⏳ Pending in queue"
-            elif shown is None:
-                shown_label = "⚪ Not evaluated"
-            else:
-                shown_label = status_badge(shown)
-            if seq.get("current") and seq["current"].get("gate") == gate:
-                shown_label += " · 🔍 awaiting your approval"
-            roadmap_rows.append({
-                "Gate": gate,
-                "Stage": label,
-                "Approval Status": shown_label,
-                "Deterministic": status_badge(det_status) if det_status else "— not run —",
-                "Foundry Agents": status_badge(foundry_status) if foundry_status else "— not run —",
-                "Case Files": len(files),
-            })
-        st.dataframe(pd.DataFrame(roadmap_rows), use_container_width=True, hide_index=True)
+def show_report(rep, key):
+    """Renders a Foundry report ('summary') or an offline decide_gate result."""
+    s = rep.get("summary", rep)
+    cat = category(s.get("final_decision"))
+    st.markdown(f'<div class="banner" style="background:{COLORS[cat]}">{escape(str(rep.get("gate", "")))} {escape(str(s.get("final_decision", "No decision")))}</div>', unsafe_allow_html=True)
+    if "summary" not in rep:
+        st.caption("Offline check: code rules only, no agents were run.")
+    rat = s.get("gater_rationale")
+    if rat:
+        rat = rat if isinstance(rat, dict) else {"rationale": rat}
+        summary_text = str(rat.get("rationale", "") or "").strip()
+        risks = [str(r).strip() for r in (rat.get("key_risks") or []) if str(r).strip()]
+        actions_raw = rat.get("qm7_actions") or []
 
-        # --- Sequential gate-by-gate review panel (stops after every gate) ---
-        if seq.get("started"):
-            if st.button("↺ Reset sequential Foundry process"):
-                st.session_state[seq_key] = {"started": False, "results": {}, "current": None, "done": False,
-                                              "queue": [], "pos": -1, "attempts": {}, "overrides": []}
-                st.rerun()
-        if seq.get("done"):
-            st.success(f"🏁 Full Foundry process completed for **{pid}** — all queued gates processed "
-                       f"({len(seq.get('results', {}))} file(s))."
-                       + (f" Human overrides recorded: {len(seq.get('overrides', []))}." if seq.get("overrides") else ""))
-            for ov in seq.get("overrides", []):
-                st.warning(f"_override_: continued past **{ov['gate']}** (`{ov['file']}`) despite {ov['decision']} by human decision.")
-        if seq.get("current"):
-            cur = seq["current"]
-            gate_cur, fname_cur = cur["gate"], cur["file"]
-            report_cur = seq["results"].get(fname_cur) or {}
-            summary_cur = report_cur.get("summary", {}) if isinstance(report_cur, dict) else {}
-            cat = seq_decision_category(report_cur) if report_cur else "OTHER"
-            decision_cur = str(summary_cur.get("final_decision", "UNKNOWN")).upper()
-            st.markdown("---")
-            st.subheader(f"🔍 Gate Review Stopped — **{gate_cur}** · `{fname_cur}`")
-            if cat == "GREEN":
-                css_class, icon = "verdict-green", "🟢"
-            elif cat == "ORANGE":
-                css_class, icon = "verdict-orange", "🟠"
-            elif cat == "RED":
-                css_class, icon = "verdict-red", "🔴"
-            else:
-                css_class, icon = "verdict-neutral", "⚪"
-            st.markdown(f'<div class="verdict-box {css_class}">{icon} {gate_cur}: {decision_cur}</div>', unsafe_allow_html=True)
-            if cur.get("error"):
-                st.error(f"Processing error: {cur['error']}")
-            if summary_cur.get("decision_source"):
-                st.caption(f"Decision source: `{summary_cur['decision_source']}` (deterministic code; GATER rationale only)")
-
-            _c1, _c2, _c3 = st.columns(3)
-            _c1.metric("Participating agents", ", ".join(summary_cur.get("evaluated_agents", report_cur.get("evaluated_agents", []))) or "—")
-            _c2.metric("Approved agents", ", ".join(summary_cur.get("approved_agents", [])) or "—")
-            _c3.metric("Non-approving", len(summary_cur.get("rejected_agents", [])))
-
-            if summary_cur.get("gater_rationale") and isinstance(summary_cur["gater_rationale"], dict):
-                rat = summary_cur["gater_rationale"]
-                if rat.get("rationale"):
-                    st.markdown(f"**🗣️ GATER Rationale:** {rat['rationale']}")
-                for kr in rat.get("key_risks") or []:
-                    st.markdown(f"- ⚠️ Risk: {kr}")
-                for qa_item in rat.get("qm7_actions") or []:
-                    st.markdown(f"- 📋 QM7: {qa_item}")
-
-            st.markdown("**🧮 Decision Basis / Facts (הפערים המפורטים):**")
-            for b in (summary_cur.get("decision_basis") or [])[:12]:
-                st.markdown(f"- {b}")
-            _facts = summary_cur.get("deterministic_facts") or []
-            if _facts:
-                st.dataframe(pd.DataFrame(_facts), use_container_width=True, hide_index=True)
-
-            _rejected = summary_cur.get("rejected_agents") or []
-            if _rejected:
-                st.markdown("**❌ Non-Approving Agents & Reasons (פירוט לפי סוכן):**")
-                for item in _rejected:
-                    with st.container(border=True):
-                        st.markdown(f"**{item.get('agent', '?')}** — `{item.get('verdict', 'fail')}`")
-                        for r in item.get("reasons", []):
-                            st.markdown(f"- {r}")
-
-            st.markdown("**▶️ Next Step (נדרש אישורך):**")
-            _next = seq["queue"][seq["pos"] + 1] if seq.get("queue") and seq["pos"] + 1 < len(seq["queue"]) else None
-            _next_label = f"next: {_next[0]} (`{_next[1].name}`)" if _next else "finish process"
-            if cat == "GREEN":
-                st.success("Green — the gate passed. You may approve continuation to the next gate.")
-                if st.button(f"✅ Approve & Continue ({_next_label})", type="primary", key=f"seq_continue_{pid}_{fname_cur}"):
-                    with st.spinner("Processing next gate..."):
-                        seq_advance(seq)
-                    st.rerun()
-            elif cat == "ORANGE":
-                st.warning("Orange — continuation is BLOCKED until you either (a) upload corrected deliverables for this gate and re-process, "
-                           "or (b) explicitly override with a conscious human decision.")
-                _render_reprocess_uploader(seq, pid, gate_cur, fname_cur)
-                _override_ok = st.checkbox("I consciously approve continuation despite the ORANGE status (human decision)",
-                                           key=f"override_{pid}_{fname_cur}")
-                if st.button(f"⚠️ Continue anyway — human override ({_next_label})", disabled=not _override_ok,
-                             key=f"seq_override_{pid}_{fname_cur}"):
-                    seq["overrides"].append({"gate": gate_cur, "file": fname_cur, "decision": decision_cur})
-                    with st.spinner("Processing next gate..."):
-                        seq_advance(seq)
-                    st.rerun()
-            else:
-                st.error("Red / blocked — you cannot continue to the next gate. Upload a corrected deliverables file for this gate and re-process it; "
-                         "continuation unlocks only when the gate turns GREEN (human override is not available for RED).")
-                _render_reprocess_uploader(seq, pid, gate_cur, fname_cur)
-
-        st.markdown("### 📦 Deliverables & Evaluation per Gate (תוצרים)")
-        for gate, label in gates:
-            files = case_files_by_gate.get(gate, [])
-            with st.expander(f"**{gate}** — {label}" + (f" · {len(files)} case file(s)" if files else " · no case file"), expanded=False):
-                if not files:
-                    st.info("No Excel case file for this gate in the project test suite.")
-                    continue
-                for cf in files:
-                    st.markdown(f"#### `{cf.name}`")
-                    delivs = deliverables_for_file(cf, gate)
-                    if delivs:
-                        st.dataframe(pd.DataFrame(delivs), use_container_width=True, hide_index=True)
-                    else:
-                        st.caption("No deliverable rows parsed for this gate.")
-                    fres = foundry_results.get(cf.name) or {}
-                    dres = det_results.get(cf.name) or {}
-                    if "summary" in fres:
-                        st.markdown(f"**Foundry decision:** {status_badge(fres['summary'].get('final_decision'))}")
-                        for b in (fres["summary"].get("decision_basis") or [])[:8]:
-                            st.markdown(f"- {b}")
-                    if "decision" in dres:
-                        st.markdown(f"**Deterministic decision:** {status_badge(dres['decision']['final_decision'])} "
-                                    f"(blocking={dres['decision']['fact_counts']['blocking']}, "
-                                    f"major={dres['decision']['fact_counts']['major']}, minor={dres['decision']['fact_counts']['minor']})")
-                        facts_df = pd.DataFrame(dres["decision"]["deterministic_facts"])
-                        if not facts_df.empty:
-                            st.dataframe(facts_df, use_container_width=True, hide_index=True)
-                    if not fres and not dres:
-                        st.caption("Run ⚡ Deterministic Roadmap or 🚀 Full Foundry Process above to evaluate this gate.")
-
-        # Reference only: ALL possible gates with explanations (not part of this project's roadmap)
-        st.divider()
-        st.markdown("### 📚 Reference — All Possible Gates (ייחוס בלבד, לא במפת הפרויקט בהכרח)")
-        st.caption("רשימת כל השערים האפשריים במדריך NPI 5.04 (תהליך מרכזי + שערי BTP מפרק 8). הסימון ✓ מציין שערים שמופיעים במפת הפרויקט הנבחר.")
-        relevant = {g for g, _ in gates}
-        ref_rows = [{
-            "Gate": g,
-            "Stage": name,
-            "Description": desc,
-            "In This Project's Roadmap": "✓ yes" if g in relevant else "— no",
-        } for g, name, desc in ALL_GATE_REFERENCE]
-        st.dataframe(pd.DataFrame(ref_rows), use_container_width=True, hide_index=True)
-
-# =============================================================================
-# TAB 2: SINGLE-GATE AUDIT (any input, selectable agents)
-# =============================================================================
-with tab_audit:
-    col_left, col_right = st.columns([1, 2], gap="large")
-
-    with col_left:
-        st.subheader("1. Audit Configuration")
-        source_mode = st.radio("Input Source", options=["Project case file", "Upload Excel file"],
-                               disabled=project is None)
-        uploaded_file = None
-        selected_case: Path | None = None
-        case_gate_default = "DDRR"
-
-        if source_mode == "Project case file" and project is not None:
-            gate_case_files = [f for f in project["case_files"] if not f.name.startswith("6_")]
-            if gate_case_files:
-                selected_case = st.selectbox(
-                    "Project case file",
-                    options=gate_case_files,
-                    format_func=lambda p: f"{p.name}  ({gate_of_case(p, project['expected']) or 'gate?'})",
-                    key="case_file_picker",
+        def _format_action(a):
+            if isinstance(a, dict):
+                return (
+                    str(a.get("owner_discipline") or "—").strip(),
+                    str(a.get("action") or "").strip(),
+                    str(a.get("evidence") or "").strip(),
                 )
-                case_gate_default = gate_of_case(selected_case, project["expected"]) or "DDRR"
-            else:
-                st.warning("No gate case files in this project.")
-        else:
-            uploaded_file = st.file_uploader("Upload NPI Project Excel File (.xlsx / .xls)", type=["xlsx", "xls"])
+            return ("—", str(a).strip(), "")
 
-        gate_options = [g for g, _ in CENTRAL_GATES]
-        default_idx = gate_options.index(case_gate_default) if case_gate_default in gate_options else 3
-        target_gate = st.selectbox("Select Target Gate", options=gate_options, index=default_idx)
+        actions = [_format_action(a) for a in actions_raw]
+        actions = [a for a in actions if a[1]]
 
-        filter_mode = st.radio(
-            "Agent Execution Scope",
-            options=["Automatic Gate-Aware Routing (NPI 5.04 Matrix)", "Custom Agent Selection (User-Filtered)"],
-        )
-        selected_agents = None
-        if filter_mode == "Custom Agent Selection (User-Filtered)":
-            selected_agents = st.multiselect(
-                "Choose Discipline Agents to Run",
-                options=DISCIPLINE_AGENTS,
-                default=["SE", "ENG"],
+        body_lines = [summary_text] if summary_text else []
+        if risks:
+            body_lines.append("Key risks:")
+            body_lines.extend([f"• {r}" for r in risks])
+        card("Gater summary", COLORS[cat], body_lines)
+
+        if actions:
+            st.markdown("##### Open actions (QM7)")
+            st.dataframe(
+                pd.DataFrame([{"Owner": o, "Action": act} for o, act, _ in actions]),
+                use_container_width=True,
+                hide_index=True,
             )
+            ev_rows = [{"Owner": o, "Action": act, "Evidence": ev} for o, act, ev in actions if ev]
+            if ev_rows:
+                with st.expander(f"Technical evidence for QM7 actions ({len(ev_rows)})"):
+                    st.dataframe(pd.DataFrame(ev_rows), use_container_width=True, hide_index=True)
 
-        has_input = (selected_case is not None) if source_mode == "Project case file" else (uploaded_file is not None)
-        run_audit_btn = st.button("🚀 Run Gate Audit (Foundry agents + deterministic decision)",
-                                  type="primary", use_container_width=True, disabled=not has_input)
+        copy_lines = [f"Gate {rep.get('gate', '')}: {s.get('final_decision', '')}"]
+        if summary_text:
+            copy_lines.extend(["", summary_text])
+        if risks:
+            copy_lines.extend(["", "Key risks:"] + [f"- {r}" for r in risks])
+        if actions:
+            copy_lines.extend(["", "QM7 actions:"] + [f"- [{o}] {act}" for o, act, _ in actions])
+        copy_button("\n".join(copy_lines), "Copy gater response")
+    rejected = s.get("rejected_agents", [])
+    if rejected:
+        st.markdown("#### Why the gate did not pass")
+        for r in rejected:
+            title = f'{r.get("agent", "?")}: {r.get("verdict", "fail")}'
+            card(title, COLORS["RED"], r.get("reasons", []))
+            copy_button("\n".join([f"Gate {rep.get('gate', '')}, {title}"] + [f"- {x}" for x in r.get("reasons", [])]), f"Copy {r.get('agent', 'agent')} findings")
+    if s.get("approved_agents"):
+        card("Approved", COLORS["GREEN"], [", ".join(s["approved_agents"])])
+    facts = s.get("deterministic_facts") or []
+    if facts:
+        with st.expander(f"Facts found by code ({len(facts)})", expanded=not rejected):
+            st.dataframe(pd.DataFrame(facts), use_container_width=True, hide_index=True)
+    elif s.get("decision_basis"):
+        card("Decision basis", COLORS[cat], s["decision_basis"])
+    st.download_button("Download report (JSON)", json.dumps(rep, indent=2, ensure_ascii=False, default=str), f"gate_report_{key}.json", key=f"dl_{key}")
 
-    with col_right:
-        if not has_input:
-            st.info("👈 Choose a project case file (sidebar project) or upload an Excel workbook, then click **Run Gate Audit**.")
-        else:
-            if source_mode == "Project case file":
-                tmp_excel_path = str(selected_case)
-            else:
-                tmp_excel_path = _get_uploaded_temp_path(uploaded_file, "audit_uploaded_tmp")
 
-            with st.expander("📄 Preview Parsed Excel Contract & Deterministic Checks", expanded=not run_audit_btn):
-                try:
-                    preview_contract = _parse_contract_for_path(Path(tmp_excel_path), target_gate)
-                    m1, m2, m3 = st.columns(3)
-                    m1.metric("Project ID", preview_contract["project_metadata"].get("Project_ID", "N/A"))
-                    m2.metric("Sheets Found", len(preview_contract["available_sheets"]))
-                    m3.metric("Total Deliverables Rows", len(preview_contract["deliverables"]))
-                    det_checks = preview_contract.get("deterministic_checks", {})
-                    if det_checks:
-                        st.markdown("**Deterministic Facts (code-computed):**")
-                        st.json(det_checks)
-                except Exception as parse_err:
-                    st.error(f"Failed to parse Excel file: {parse_err}")
+def run_agents(path, gate, agents=None):
+    with st.spinner(f"Agents are reviewing gate {gate}"):
+        try:
+            return run_gate_audit(str(path), gate_name=gate, selected_agents=agents)
+        except Exception as e:
+            st.error(f"The run for {gate} failed: {e}")
 
-            if run_audit_btn:
-                if filter_mode == "Custom Agent Selection (User-Filtered)" and not selected_agents:
-                    st.warning("Please select at least one discipline agent to run.")
-                else:
-                    with st.spinner(f"Running Foundry agents for gate **{target_gate}**... (decision computed deterministically in code)"):
-                        try:
-                            report = run_gate_audit(
-                                tmp_excel_path,
-                                gate_name=target_gate,
-                                selected_agents=selected_agents,
-                            )
-                            st.session_state["last_audit_report"] = report
-                        except Exception as audit_err:
-                            st.error(f"Audit execution failed: {audit_err}")
 
-            if "last_audit_report" in st.session_state:
-                report = st.session_state["last_audit_report"]
-                summary = report.get("summary", {})
-                decision = str(summary.get("final_decision", "UNKNOWN")).upper()
+# ---------------------------------------------------------------- chat
+ROLES = {
+    "SE": "the Systems Engineering agent: requirements, ICDs, open TBDs, weight and power budgets, verification traceability",
+    "PM": "the Project Management agent: SOW, WBS, PMP, risk management, full-kit readiness and approvals of deliverables",
+    "PMO": "the Planning and Control (PMO) agent: schedule and budget baselines, critical path, work hours, QM7 action items",
+    "QA": "the Quality Assurance (QA / PPQA) agent: audits, peer reviews, NCRs, the deliverables quality review table",
+    "ENG": "the Engineering Team Lead agent (software, electronics, mechanics): detailed design maturity, design reviews, unit test readiness",
+    "CM": "the Configuration Management agent: CM plan, baselines, release levels, formal releases, ECR/ECO control",
+    "GATER": "the Gater agent: you lead gate reviews, weigh the discipline agents' findings and recommend a gate status for a human to decide",
+    "TAILORING": "the Tailoring agent: you fit lifecycle model, gates, disciplines and deliverables to a project",
+}
 
-                st.subheader("2. Final Gate Decision (deterministic, Code → LLM → Code)")
-                if "GREEN" in decision:
-                    css_class, icon = "verdict-green", "🟢"
-                elif "ORANGE" in decision or "AMBER" in decision or "YELLOW" in decision:
-                    css_class, icon = "verdict-orange", "🟠"
-                elif "RED" in decision:
-                    css_class, icon = "verdict-red", "🔴"
-                else:
-                    css_class, icon = "verdict-neutral", "⚪"
 
-                st.markdown(f'<div class="verdict-box {css_class}">{icon} FINAL DECISION: {decision}</div>', unsafe_allow_html=True)
-                if summary.get("decision_source"):
-                    st.caption(f"Decision source: `{summary['decision_source']}` · GATER agent provides rationale only and cannot override this decision.")
+def ask_agent(agent, history):
+    from azure.ai.projects import AIProjectClient
+    from azure.identity import AzureCliCredential
+    role = (f"You are {agent}, {ROLES.get(agent, 'an NPI discipline agent')}. You are one of the AI agents of an NPI gate review system "
+            "that follows IAI NPI guide 800.01.02 version 5.04. This is a free chat, not a gate audit: the user may ask anything, "
+            f"with or without a project. Speak in the first person as the {agent} agent. If asked who you are, say that you are the {agent} AI agent "
+            "and describe your responsibility. You are an AI, not a human. Reply in plain natural language, in the language of the question, "
+            "with no JSON, no code blocks and no verdict schema.")
+    msgs = []
+    for m in history[-12:]:
+        text = m["content"]
+        if m["role"] == "assistant" and m.get("agent") != agent:
+            text = f"(Answer given earlier by the {m.get('agent')} agent, not by you) {text}"
+        msgs.append({"role": m["role"], "content": text})
+    msgs[-1]["content"] = f"[Your role for this conversation: {role}]\n\nQuestion: {msgs[-1]['content']}"
+    with AIProjectClient(endpoint=os.environ["AZURE_AI_PROJECT_ENDPOINT"], credential=AzureCliCredential()) as client:
+        res = client.get_openai_client().responses.create(input=msgs, extra_body={"agent_reference": {"name": agent, "type": "agent_reference"}})
+    return to_prose(res.output_text)
 
-                verdict_text = format_verdict_for_clipboard(report)
-                render_copy_verdict_button(verdict_text)
-                with st.expander("📝 View Copyable Text Summary"):
-                    st.code(verdict_text, language="text")
 
-                c1, c2, c3 = st.columns(3)
-                c1.metric("Project", report.get("project_id", "N/A"))
-                c2.metric("Gate", report.get("gate", "N/A"))
-                c3.metric("Scope", summary.get("audit_scope", "N/A"))
-
-                evaluated = summary.get("evaluated_agents", report.get("evaluated_agents", []))
-                approved = summary.get("approved_agents", [])
-                rejected = summary.get("rejected_agents", [])
-
-                basis = summary.get("decision_basis") or []
-                if basis:
-                    with st.expander("🧮 Deterministic Decision Basis & Facts", expanded=True):
-                        for b in basis:
-                            st.markdown(f"- {b}")
-                        facts = summary.get("deterministic_facts") or []
-                        if facts:
-                            st.dataframe(pd.DataFrame(facts), use_container_width=True, hide_index=True)
-
-                st.markdown(f"**Evaluated Agents:** `{', '.join(evaluated) if evaluated else 'None'}`")
-                st.markdown(f"**Approved Agents:** `{', '.join(approved) if approved else 'None'}`")
-
-                if not rejected:
-                    st.success("✅ All evaluated discipline agents passed with zero blocking issues!")
-                else:
-                    st.error("❌ Non-Approving Agents & Rejection Reasons:")
-                    for item in rejected:
-                        agent = item.get("agent", "UNKNOWN")
-                        verdict = item.get("verdict", "fail")
-                        reasons = item.get("reasons", [])
-                        with st.container(border=True):
-                            st.markdown(f"**{agent}** — Verdict: `{verdict}`")
-                            for r in reasons:
-                                st.markdown(f"- {r}")
-
-                if summary.get("llm_only_fail_agents"):
-                    st.warning(f"LLM-only failures (no deterministic fact — human review advised): {summary['llm_only_fail_agents']}")
-
-                if summary.get("gater_rationale"):
-                    with st.expander("🗣️ GATER Rationale (LLM narration; decision fixed by code)"):
-                        st.json(summary["gater_rationale"])
-
-                with st.expander("🔍 Inspect Parsed Discipline Outputs"):
-                    st.json(report.get("parsed_discipline_outputs", {}))
-                with st.expander("🔍 Inspect Raw Discipline Agent Outputs"):
-                    st.json(report.get("discipline_outputs", {}))
-
-                st.download_button(
-                    label="⬇️ Download Full Audit Report (JSON)",
-                    data=json.dumps(report, indent=2, ensure_ascii=False, default=str),
-                    file_name=f"{report.get('project_id', 'NPI')}_{report.get('gate', 'GATE')}_Audit_Report.json",
-                    mime="application/json",
-                )
-
-# =============================================================================
-# TAB 3: TAILORING GENERATOR (Planning Mode)
-# =============================================================================
-with tab_tailoring:
-    st.subheader("Generate Project-Specific NPI 5.04 Tailoring Plan")
-    st.write("Configure your project parameters below. The Foundry `TAILORING` agent will determine applicable gates across all 5 official NPI 5.04 lifecycle models (Standard, Feasibility, MRO, BTP, Demonstrator) and apply Table 3 & Table 10 thresholds to generate a ready-to-use Excel checklist.")
-
-    with st.form("tailoring_form"):
-        t_col1, t_col2 = st.columns(2)
-        with t_col1:
-            t_project_id = st.text_input("Project ID", value="PRJ-2026-NEW-01")
-            t_lifecycle = st.selectbox(
-                "Lifecycle / Project Type (Table 1; Rapid Dev canceled in v5.04)",
-                options=list(LIFECYCLE_MODELS.keys()),
-            )
-            t_budget = st.number_input("Estimated Budget / NRE (USD)", min_value=0, value=1200000, step=50000)
-            t_has_hw = st.selectbox("Includes Custom Hardware / Manufacturing?", options=["Yes", "No"])
-            t_risk = st.selectbox("Overall Project Risk Level", options=["Low", "Medium", "High"], index=1)
-        with t_col2:
-            t_sw_hours = st.number_input("Estimated Software Work Hours (≥1,800 triggers Table 10)", min_value=0, value=2400, step=100)
-            t_el_hours = st.number_input("Estimated Electronics Work Hours (≥1,800 triggers Table 10)", min_value=0, value=0, step=100)
-            t_mech_hours = st.number_input("Estimated Mechanical Work Hours (≥1,800 triggers Table 10)", min_value=0, value=0, step=100)
-            t_ils = st.selectbox("ILS Included in Contract? (Table 10)", options=["No", "Yes"])
-            t_certif = st.selectbox("Aviation Certification / Licensing Required? (Table 10)", options=["No", "Yes"])
-
-        t_scope = st.text_input(
-            "Project Scope & Engineering Context (discipline, delta-design, production context)",
-            placeholder="e.g., Airborne radar signal processing upgrade on existing qualified hardware; no mechanical fabrication required.",
-        )
-
-        generate_plan_btn = st.form_submit_button("✨ Generate NPI Tailoring Plan", type="primary")
-
-    if generate_plan_btn:
-        profile = {
-            "Project_ID": t_project_id.strip() or "PRJ-2026-NEW-01",
-            "Lifecycle_Model": t_lifecycle,
-            "Scope_Description": t_scope.strip() or "Standard engineering project per lifecycle model.",
-            "Budget_USD": float(t_budget),
-            "SW_Work_Hours": float(t_sw_hours),
-            "Electronics_Work_Hours": float(t_el_hours),
-            "Mechanical_Work_Hours": float(t_mech_hours),
-            "Includes_Hardware_Manufacturing": t_has_hw,
-            "ILS_In_Contract": t_ils,
-            "Aviation_Licensing_Required": t_certif,
-            "Risk_Level": t_risk,
-        }
-        with st.spinner("Consulting Foundry TAILORING agent per IAI NPI 5.04..."):
+@st.fragment
+def chat_panel():
+    st.markdown("#### Ask an agent")
+    agent = st.pills("Agent", CHAT_AGENTS, default="SE", label_visibility="collapsed") or "SE"
+    history = st.session_state.setdefault("chat", [])
+    box = st.container(height=520, border=True)
+    prompt = st.chat_input(f"Message {agent}")
+    with box:
+        if not history and not prompt:
+            st.caption("Ask anything. The question does not have to be about the loaded project.")
+        for m in history:
+            with st.chat_message(m["role"]):
+                if m["role"] == "assistant":
+                    st.caption(m["agent"])
+                st.markdown(m["content"])
+        if prompt:
+            history.append({"role": "user", "content": prompt})
+            st.chat_message("user").markdown(prompt)
             try:
-                plan_json = invoke_tailoring_agent(profile)
-                excel_path = export_tailoring_plan_to_excel(profile, plan_json)
-                st.session_state["tailoring_result"] = {
-                    "plan_json": plan_json,
-                    "excel_path": str(excel_path),
-                    "file_name": excel_path.name,
-                }
+                with st.spinner(f"{agent} is answering"):
+                    answer = ask_agent(agent, history)
+                history.append({"role": "assistant", "content": answer, "agent": agent})
+                st.chat_message("assistant").markdown(answer)
             except Exception as e:
-                st.error(f"Tailoring generation failed: {e}")
+                history.pop()
+                st.error(f"Could not reach {agent}: {e}. Check .env and run az login.")
+    if history and st.button("Clear chat"):
+        history.clear()
+        st.rerun(scope="fragment")
+
+
+# ---------------------------------------------------------------- main screen
+st.markdown('<div class="hero"><h1>NPI Gate Control</h1><p>Gate readiness and tailoring by NPI guide 800.01.02, version 5.04</p></div>', unsafe_allow_html=True)
+tab_map, tab_audit, tab_tail = st.tabs(["Project roadmap", "Single gate or agent", "Tailoring"])
+PROJECTS = projects()
+
+with tab_map:
+    main, side = st.columns([2.3, 1], gap="large")
+    with side:
+        chat_panel()
+    with main:
+        uploads = st.file_uploader("Project Excel files (one workbook, or one per gate)", type=["xlsx", "xls"], accept_multiple_files=True)
+        name = st.selectbox("Or open a project folder", list(PROJECTS), disabled=bool(uploads)) if PROJECTS else None
+        files, expected = ([save_upload(f) for f in uploads], {}) if uploads else PROJECTS.get(name, ([], {}))
+        by_gate = {}
+        for f in files:
+            for g in gates_in(f, expected):
+                by_gate.setdefault(g, []).append(f)
+        gates = sorted(by_gate, key=GATE_ORDER.index)
+        if not gates:
+            st.info("Upload a project workbook to see its gate roadmap.")
+        else:
+            pkey = hashlib.sha256("|".join(f"{f}:{f.stat().st_mtime_ns}" for f in files).encode()).hexdigest()[:10]
+            state = st.session_state.setdefault(f"run_{pkey}", {"runs": {}, "fixed": {}, "pos": None, "overrides": []})
+            queue = [(g, state["fixed"].get((g, f.name), f), f.name) for g in gates for f in by_gate[g]]
+
+            a, b, c = st.columns(3)
+            if a.button("Run full review with agents", type="primary", use_container_width=True):
+                state.update(runs={}, overrides=[], pos=0)
+                rep = run_agents(queue[0][1], queue[0][0])
+                if rep:
+                    state["runs"][(queue[0][0], queue[0][2])] = rep
+            if b.button("Quick offline check", use_container_width=True):
+                state["pos"] = None
+                for g, path, fname in queue:
+                    try:
+                        state["runs"][(g, fname)] = {**decide_gate(contract_of(path, g), {}), "gate": g}
+                    except Exception as e:
+                        st.error(f"{fname}: {e}")
+            if c.button("Reset", use_container_width=True):
+                state.update(runs={}, fixed={}, overrides=[], pos=None)
+
+            status = {}
+            for (g, _), rep in state["runs"].items():
+                cat = category(rep.get("summary", rep).get("final_decision"))
+                status[g] = max(status.get(g, "NONE"), cat, key=RANK.get)
+            waiting = queue[state["pos"]][0] if state["pos"] is not None and state["pos"] < len(queue) else None
+            slot = st.empty()
+            selected = st.pills("Show gate", gates, default=waiting or gates[0], key=f"sel_{pkey}_{waiting}") or gates[0]
+            with slot:
+                chain(gates, status, selected)
+            for o in state["overrides"]:
+                st.warning(f"Gate {o} was continued by human override.")
+
+            if waiting:
+                g, path, fname = queue[state["pos"]]
+                rep = state["runs"].get((g, fname))
+                cat = category((rep or {}).get("summary", {}).get("final_decision"))
+                st.markdown(f"**Stopped at {g} for your decision** ({fname})")
+                go = False
+                if cat == "GREEN":
+                    go = st.button("Approve and continue", type="primary")
+                else:
+                    fix = st.file_uploader("Corrected file for this gate", type=["xlsx"], key=f"fix_{pkey}_{state['pos']}")
+                    if st.button("Run this gate again"):
+                        new_path = save_upload(fix) if fix else path
+                        new = run_agents(new_path, g)
+                        if new:
+                            state["fixed"][(g, fname)] = new_path
+                            state["runs"][(g, fname)] = new
+                            st.rerun()
+                    if cat == "ORANGE" and st.checkbox("I approve continuing despite the orange result", key=f"ok_{pkey}_{state['pos']}"):
+                        go = st.button("Continue by override")
+                        if go:
+                            state["overrides"].append(g)
+                if go:
+                    nxt = state["pos"] + 1
+                    new = run_agents(queue[nxt][1], queue[nxt][0]) if nxt < len(queue) else None
+                    if nxt >= len(queue) or new:
+                        state["pos"] = nxt
+                        if new:
+                            state["runs"][(queue[nxt][0], queue[nxt][2])] = new
+                        st.rerun()
+
+            for g, path, fname in queue:
+                if g != selected:
+                    continue
+                if (g, fname) in state["runs"]:
+                    show_report(state["runs"][(g, fname)], f"{pkey}_{g}_{fname}")
+                with st.expander(f"Deliverables in {fname}"):
+                    try:
+                        rows = contract_of(path, g).get("deliverables", [])
+                        st.dataframe(pd.DataFrame([r for r in rows if str(r.get("Gate", g)).strip().upper() in (g, "")]), use_container_width=True, hide_index=True)
+                    except Exception as e:
+                        st.error(str(e))
+
+with tab_audit:
+    left, right = st.columns([1, 2.2], gap="large")
+    with left:
+        up = st.file_uploader("Excel file", type=["xlsx", "xls"], key="one")
+        case = None
+        if not up and PROJECTS:
+            folder = st.selectbox("Project folder", list(PROJECTS), key="one_folder")
+            case = st.selectbox("Case file", PROJECTS[folder][0], format_func=lambda p: p.name)
+        path = save_upload(up) if up else case
+        found = gates_in(path) if path else []
+        gate = st.selectbox("Gate", GATE_ORDER, index=GATE_ORDER.index(found[0]) if found else 0)
+        agents = st.multiselect("Agents (empty means routing by the NPI matrix)", list(DISCIPLINE_AGENTS))
+        if st.button("Run this gate", type="primary", disabled=not path, use_container_width=True):
+            rep = run_agents(path, gate, agents or None)
+            if rep:
+                st.session_state["last_audit_report"] = rep
+    with right:
+        rep = st.session_state.get("last_audit_report")
+        if rep:
+            show_report(rep, "single")
+            with st.expander("Raw agent outputs"):
+                st.json(rep.get("discipline_outputs", {}))
+        else:
+            st.info("Choose a file and a gate, then run.")
+
+with tab_tail:
+    def _read_tail_doc(doc_file) -> str:
+        if not doc_file:
+            return ""
+        if doc_file.name.lower().endswith(".docx"):
+            txt = docx_text(doc_file)
+        elif doc_file.name.lower().endswith(".pdf"):
+            from pypdf import PdfReader
+            txt = "\n".join(p.extract_text() or "" for p in PdfReader(doc_file).pages)
+        else:
+            txt = doc_file.getvalue().decode("utf-8", errors="replace")
+        if not txt.strip():
+            raise ValueError("No text found in the document. A scanned file needs OCR first.")
+        return txt
+
+    def _stage_extracted_facts(facts: dict) -> list[str]:
+        updates = {}
+        num_map = {
+            "Budget_USD": ("tail_budget", float),
+            "SW_Work_Hours": ("tail_sw", int),
+            "Electronics_Work_Hours": ("tail_el", int),
+            "Mechanical_Work_Hours": ("tail_mech", int),
+        }
+        for src, (wkey, cast) in num_map.items():
+            val = _num(facts.get(src))
+            if val is not None:
+                updates[wkey] = max(cast(round(val)), 0)
+        for src, wkey in (("ILS_In_Contract", "tail_ils"), ("Aviation_Licensing_Required", "tail_lic")):
+            raw = str(facts.get(src) or "").strip().lower()
+            if raw in ("yes", "true", "1", "y", "required"):
+                updates[wkey] = "Yes"
+            elif raw in ("no", "false", "0", "n", "not required", "none", "n/a"):
+                updates[wkey] = "No"
+        st.session_state["tail_pending_apply"] = updates
+        return list(updates.keys())
+
+    # Initialize widget defaults and apply any staged auto-fill BEFORE widgets instantiate.
+    st.session_state.setdefault("tail_pid", "PRJ-2027-NEW-01")
+    st.session_state.setdefault("tail_budget", 1200000.0)
+    st.session_state.setdefault("tail_sw", 0)
+    st.session_state.setdefault("tail_el", 0)
+    st.session_state.setdefault("tail_mech", 0)
+    st.session_state.setdefault("tail_ils", "No")
+    st.session_state.setdefault("tail_lic", "No")
+    st.session_state.setdefault("tail_notes", "")
+
+    pending_apply = st.session_state.pop("tail_pending_apply", None)
+    if pending_apply:
+        for k, v in pending_apply.items():
+            st.session_state[k] = v
+
+    doc = st.file_uploader("Specification or requirements document", type=["docx", "pdf", "txt", "md"], key="tail_doc")
+    notes = st.text_area("Short scope description", key="tail_notes")
+
+    if st.button("Extract Parameters from Document / Scope", use_container_width=False):
+        try:
+            doc_txt = _read_tail_doc(doc)
+            combined = f"{notes}\n{doc_txt[:12000]}".strip()
+            if not combined:
+                raise ValueError("Upload a document or enter a scope description first.")
+            if len(doc_txt) > 12000:
+                st.warning("The document is long. Only the first 12,000 characters were sent.")
+            with st.spinner("Extracting project parameters from document"):
+                facts = extract_project_facts_from_text(combined)
+            _stage_extracted_facts(facts)
+            st.session_state["tail_extracted_facts"] = facts
+            st.session_state["tail_auto_filled"] = True
+            st.rerun()
+        except Exception as e:
+            st.error(f"Extraction failed: {e}")
+
+    if st.session_state.get("tail_auto_filled"):
+        st.info("Auto-extracted from document — please review before running Tailoring.")
+
+    with st.form("tailoring"):
+        c1, c2, c3 = st.columns(3)
+        pid = c1.text_input("Project ID", key="tail_pid")
+        auto = "Propose from the document"
+        model = c1.selectbox("Lifecycle model", [auto] + list(LIFECYCLE_MODELS), key="tail_model")
+        budget = c1.number_input("Budget / NRE (USD)", min_value=0.0, step=50000.0, key="tail_budget")
+        sw = c2.number_input("Software hours", min_value=0, step=100, key="tail_sw")
+        el = c2.number_input("Electronics hours", min_value=0, step=100, key="tail_el")
+        mech = c2.number_input("Mechanical hours", min_value=0, step=100, key="tail_mech")
+        hw = c3.selectbox("Custom hardware", ["Yes", "No"], key="tail_hw")
+        ils = c3.selectbox("ILS in contract", ["No", "Yes"], key="tail_ils")
+        lic = c3.selectbox("Aviation licensing", ["No", "Yes"], key="tail_lic")
+        risk = c3.selectbox("Risk", ["Low", "Medium", "High"], index=1, key="tail_risk")
+        submit = st.form_submit_button("Propose lifecycle and gates", type="primary")
+
+    auto_rerun = st.session_state.pop("tail_pending_rerun", False)
+    if submit or auto_rerun:
+        try:
+            if model == auto and not doc and not notes.strip():
+                raise ValueError("Upload a document or write a scope description so a lifecycle can be proposed.")
+            text = _read_tail_doc(doc)
+            if len(text) > 12000:
+                st.warning("The document is long. Only the first 12,000 characters were sent.")
+            profile = {
+                "Project_ID": pid,
+                "Lifecycle_Model": model,
+                "Budget_USD": float(budget),
+                "SW_Work_Hours": sw,
+                "Electronics_Work_Hours": el,
+                "Mechanical_Work_Hours": mech,
+                "Includes_Hardware_Manufacturing": hw,
+                "ILS_In_Contract": ils,
+                "Aviation_Licensing_Required": lic,
+                "Risk_Level": risk,
+                "Scope_Description": f"{notes}\n{text[:12000]}".strip() or "Not provided",
+            }
+            with st.spinner("The tailoring agent is building a proposal"):
+                plan = invoke_tailoring_agent(profile)
+                st.session_state["tailoring_result"] = (plan, str(export_tailoring_plan_to_excel(profile, plan)))
+                st.session_state["tail_auto_filled"] = False
+        except Exception as e:
+            st.error(f"Tailoring failed: {e}")
 
     if "tailoring_result" in st.session_state:
-        res = st.session_state["tailoring_result"]
-        plan_json = res["plan_json"]
+        plan, xlsx = st.session_state["tailoring_result"]
+        warnings = plan.get("consistency_warnings") or []
+        if warnings:
+            st.warning("Mismatch detected between form values and the document. Review before approving the plan.")
+            st.dataframe(
+                pd.DataFrame([
+                    {
+                        "Field": w.get("field", ""),
+                        "Form Value": w.get("form_value", ""),
+                        "Document Value": w.get("document_value", ""),
+                        "Evidence": w.get("evidence", ""),
+                    }
+                    for w in warnings
+                ]),
+                use_container_width=True,
+                hide_index=True,
+            )
+            if st.button("Apply Extracted Values & Re-Run Tailoring", type="primary"):
+                extracted = plan.get("extracted_scope_facts") or {}
+                _stage_extracted_facts(extracted)
+                st.session_state["tail_pending_rerun"] = True
+                st.rerun()
 
-        st.success("✅ Tailoring Plan Generated Successfully!")
-        if plan_json.get("gater_tier"):
-            st.caption(f"**Recommended Gater Tier (Table 3):** `{plan_json['gater_tier']}`")
-        st.markdown(f"**Executive Tailoring Rationale:** {plan_json.get('tailoring_summary', '')}")
-        if plan_json.get("conditional_triggers"):
-            st.markdown(f"**Conditional Triggers:** `{plan_json['conditional_triggers']}`")
-        if plan_json.get("waivers_requested"):
-            st.markdown(f"**Waivers Requested:** `{plan_json['waivers_requested']}`")
-
-        st.markdown("### Applicable Gates Plan")
-        gates_df = pd.DataFrame(plan_json.get("applicable_gates", []))
-        st.dataframe(gates_df, use_container_width=True)
-
-        st.markdown("### Planned Deliverables Checklist")
-        deliv_df = pd.DataFrame(plan_json.get("deliverables_plan", []))
-        st.dataframe(deliv_df, use_container_width=True)
-
-        with open(res["excel_path"], "rb") as f:
-            excel_bytes = f.read()
-
-        st.download_button(
-            label=f"⬇️ Download Tailoring Plan Excel ({res['file_name']})",
-            data=excel_bytes,
-            file_name=res["file_name"],
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            type="primary",
-        )
+        card("Proposal: " + str(plan.get("lifecycle_model", "")), "#14233b", [plan.get("lifecycle_rationale", ""), plan.get("tailoring_summary", "")])
+        q_warnings = plan.get("quality_warnings") or []
+        if q_warnings:
+            st.warning("Tailoring quality checks flagged item(s) for review:\n" + "\n".join(f"- {w}" for w in q_warnings))
+        if plan.get("gater_tier"):
+            st.caption(f"Recommended Gater tier (Table 3): `{plan['gater_tier']}`")
+        rows = plan.get("applicable_gates", [])
+        chain([str(r.get("Gate")) for r in rows if str(r.get("Status")).lower() != "waived"], {}, None)
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(plan.get("deliverables_plan", [])), use_container_width=True, hide_index=True)
+        st.download_button("Download tailoring plan (Excel)", Path(xlsx).read_bytes(), Path(xlsx).name)

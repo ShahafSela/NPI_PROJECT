@@ -423,18 +423,21 @@ def run_gate_audit(
         print("      Asking GATER agent for rationale only (decision is fixed by code)...")
         rationale_schema = {
             "decision_echo": decision["final_decision"],
-            "rationale": "Concise justification consistent with decision_basis",
-            "key_risks": ["Risk 1"],
-            "qm7_actions": [{"action": "...", "owner_discipline": "PM", "evidence": "..."}],
+            "rationale": "2-3 short plain-language sentences for a human manager: why the gate got this status and whether escalation is required. No raw field/code strings.",
+            "key_risks": ["Up to 3 short, distinct risks (one sentence each, no repeating actions)"],
+            "qm7_actions": [{"action": "One short, clear action sentence for a human owner", "owner_discipline": "PM", "evidence": "Short fact reference"}],
         }
         gater_prompt = (
             f"You are the GATER agent in RATIONALE-ONLY mode. A deterministic rulebook has ALREADY decided this gate.\n"
             f"Project '{project_id}', gate '{gate_name}', deterministic decision: {decision['final_decision']}.\n"
-            f"RULES:\n"
+            f"STYLE & LENGTH RULES (write for a busy human manager, NOT a machine log):\n"
             f"1. Output ONLY a single valid raw JSON object in English matching this structure (do NOT change the decision):\n"
             f"{json.dumps(rationale_schema, indent=2)}\n"
-            f"2. decision_echo MUST equal '{decision['final_decision']}' exactly. Every claim must cite evidence from the deterministic facts or discipline findings below.\n"
-            f"3. Agents marked 'not_evaluated' were intentionally excluded -- do not penalize them.\n\n"
+            f"2. decision_echo MUST equal '{decision['final_decision']}' exactly.\n"
+            f"3. rationale: MAX 2-3 short plain-language sentences (under 65 words). Do NOT list every artifact ID or paste raw code strings (like 'deliverables[...]' or 'project_metadata....'). If RED, mention escalation to the Plant/Division Manager.\n"
+            f"4. key_risks: MAX 3 concise bullets (one sentence each). Highlight only the highest-impact risks; do NOT repeat minor items.\n"
+            f"5. qm7_actions: group related facts into concise, readable actions (max 1 line per action, plain human language). Put the technical reference ONLY in the 'evidence' field, never inside 'action'.\n"
+            f"6. Agents marked 'not_evaluated' were intentionally excluded -- do not penalize them. Mention LLM-only disagreements briefly only if they exist.\n\n"
             f"Decision basis (code):\n{json.dumps(decision['decision_basis'], indent=2, ensure_ascii=False)}\n\n"
             f"Deterministic facts (code):\n{json.dumps(decision['deterministic_facts'], indent=2, ensure_ascii=False)}\n\n"
             f"Parsed discipline outputs:\n{json.dumps({a: parsed_disciplines[a] for a in agents_to_run}, indent=2, ensure_ascii=False, default=str)}"

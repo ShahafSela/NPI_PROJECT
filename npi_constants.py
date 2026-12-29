@@ -242,6 +242,92 @@ def _lookup(metadata: dict, candidates: list[str]):
     return None
 
 
+def recommend_lifecycle_model_hint(inputs: dict, scope_text: str = "") -> dict:
+    """Deterministic NPI 5.04 lifecycle baseline hint (Code -> LLM -> Code).
+
+    Disambiguates Demonstrator vs. Feasibility below $5M and detects BTP/MRO/Standard
+    without overriding user choice — returned as {"suggested_model", "reason"}.
+    """
+    text = f"{scope_text or ''} {_lookup(inputs, ['Scope_Description']) or ''}".lower()
+    budget = _to_float(_lookup(inputs, ["Budget_USD", "Approved_Budget_Baseline_USD", "NRE_USD"])) or 0.0
+    hw_mfg = _to_bool(_lookup(inputs, ["Includes_Hardware_Manufacturing", "Hardware_Manufacturing"]))
+
+    has_customer_tdp = any(
+        k in text for k in (
+            "build-to-print", "built to print", "btp", "customer-owned tdp",
+            "customer-owned", "customer released tdp", "existing tdp",
+            "no design changes", "no design change", "drawings provided",
+            "type certificate", "ship sets", "ship-sets",
+        )
+    )
+    has_serial_prod = any(
+        k in text for k in (
+            "serial production", "batch production", "production commitment",
+            "production contract", "ship sets", "ship-sets", "mass production",
+        )
+    )
+    no_prod_commitment = any(
+        k in text for k in (
+            "no production commitment", "no serial production", "one-off",
+            "no product program", "decision on a product program",
+            "not planned for serial",
+        )
+    )
+    is_mro = any(k in text for k in ("mro", "maintenance, repair", "overhaul", "repair and overhaul"))
+    has_physical_proto = bool(hw_mfg) or any(
+        k in text for k in (
+            "prototype", "demonstrator", "demo pod", "flight test",
+            "flight demonstration", "wind tunnel", "physical pod",
+            "build one ", "design and build", "test aircraft",
+        )
+    )
+    is_paper_study = any(
+        k in text for k in (
+            "feasibility study", "paper study", "analytical study",
+            "trade study only", "concept evaluation only", "no hardware",
+        )
+    )
+
+    if is_mro and not has_physical_proto:
+        return {
+            "suggested_model": "MRO",
+            "reason": "Scope describes maintenance/repair/overhaul organization against existing literature (Ch. 6).",
+        }
+
+    if has_customer_tdp and (has_serial_prod or "no design" in text):
+        return {
+            "suggested_model": "Build-to-Print (BTP)",
+            "reason": "Customer-owned TDP/drawings with no design changes for production (Ch. 7).",
+        }
+
+    if has_physical_proto and budget >= DEMONSTRATOR_MIN_INVESTMENT_USD and (budget < STANDARD_PROCESS_BUDGET_USD or no_prod_commitment) and (no_prod_commitment or not has_serial_prod):
+        return {
+            "suggested_model": "Demonstrator",
+            "reason": (
+                f"Physical prototype/flight or tunnel demonstration with budget "
+                f"${budget:,.0f} (>= $500K, < $5M or no serial production commitment) — "
+                "Guide Ch. 8 / p. 60 specifies Demonstrator, not Feasibility."
+            ),
+        }
+
+    if budget >= STANDARD_PROCESS_BUDGET_USD or (has_serial_prod and not has_customer_tdp):
+        return {
+            "suggested_model": "Standard Development & Production",
+            "reason": f"Budget ${budget:,.0f} >= $5M standard NPI threshold (§2.2) or full R&D with serial production.",
+        }
+
+    if is_paper_study or not has_physical_proto:
+        return {
+            "suggested_model": "Feasibility",
+            "reason": "Purely analytical/concept study without building a flight-testable or full one-off physical prototype (Ch. 5).",
+        }
+
+    return {
+        "suggested_model": "Demonstrator" if budget >= DEMONSTRATOR_MIN_INVESTMENT_USD else "Feasibility",
+        "reason": f"Fallback based on physical prototype flag and budget ${budget:,.0f} vs. $500K Demonstrator threshold (p. 60).",
+    }
+
+
 def recommend_gater_tier(metadata: dict) -> str:
     """Apply Guide 5.04 Table 3 (p. 30) Gater selection tier rule."""
     lifecycle = str(_lookup(metadata, ["Lifecycle_Model", "Project_Type"]) or "").lower()
