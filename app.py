@@ -268,7 +268,7 @@ ROLES = {
 def ask_agent(agent, history):
     from azure.ai.projects import AIProjectClient
     from azure.identity import AzureCliCredential
-    from azure.identity import DefaultAzureCredential
+    from azure.identity import DefaultAzureCredential  
     role = (f"You are {agent}, {ROLES.get(agent, 'an NPI discipline agent')}. You are one of the AI agents of an NPI gate review system "
             "that follows IAI NPI guide 800.01.02 version 5.04. This is a free chat, not a gate audit: the user may ask anything, "
             f"with or without a project. Speak in the first person as the {agent} agent. If asked who you are, say that you are the {agent} AI agent "
