@@ -162,7 +162,7 @@ To handle Azure AI Foundry student/low TPM quotas reliably:
 - **Format-repair retry** re-asks any agent whose verdict cannot be parsed and ignores
   API errors during repair so valid raw outputs are never overwritten.
 - **Lazy Azure initialization**: `npi_orchestrator.py` and `npi_tailoring.py` only
-  require `AZURE_AI_PROJECT_ENDPOINT` and `AzureCliCredential` when calling Foundry, so
+  require `AZURE_AI_PROJECT_ENDPOINT` and `DefaultAzureCredential` when calling Foundry, so
   offline deterministic audits and the UI roadmap work without `.env` configured.
 
 ## Repository layout (code only)

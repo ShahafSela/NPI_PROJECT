@@ -268,6 +268,7 @@ ROLES = {
 def ask_agent(agent, history):
     from azure.ai.projects import AIProjectClient
     from azure.identity import AzureCliCredential
+    from azure.identity import DefaultAzureCredential
     role = (f"You are {agent}, {ROLES.get(agent, 'an NPI discipline agent')}. You are one of the AI agents of an NPI gate review system "
             "that follows IAI NPI guide 800.01.02 version 5.04. This is a free chat, not a gate audit: the user may ask anything, "
             f"with or without a project. Speak in the first person as the {agent} agent. If asked who you are, say that you are the {agent} AI agent "
@@ -280,7 +281,7 @@ def ask_agent(agent, history):
             text = f"(Answer given earlier by the {m.get('agent')} agent, not by you) {text}"
         msgs.append({"role": m["role"], "content": text})
     msgs[-1]["content"] = f"[Your role for this conversation: {role}]\n\nQuestion: {msgs[-1]['content']}"
-    with AIProjectClient(endpoint=os.environ["AZURE_AI_PROJECT_ENDPOINT"], credential=AzureCliCredential()) as client:
+    with AIProjectClient(endpoint=os.environ["AZURE_AI_PROJECT_ENDPOINT"], credential=DefaultAzureCredential()) as client:
         res = client.get_openai_client().responses.create(input=msgs, extra_body={"agent_reference": {"name": agent, "type": "agent_reference"}})
     return to_prose(res.output_text)
 

@@ -37,7 +37,8 @@ def _get_credential():
     global _credential
     if _credential is None:
         from azure.identity import AzureCliCredential
-        _credential = AzureCliCredential()
+        from azure.identity import DefaultAzureCredential
+        _credential = DefaultAzureCredential()
     return _credential
 
 

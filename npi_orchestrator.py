@@ -34,7 +34,8 @@ def _get_credential():
     global _credential
     if _credential is None:
         from azure.identity import AzureCliCredential
-        _credential = AzureCliCredential()
+        from azure.identity import DefaultAzureCredential
+        _credential = DefaultAzureCredential()
     return _credential
 
 def get_relevant_agents(gate_name: str, contract: dict, selected_agents: list[str] | None = None) -> tuple[list[str], dict[str, str]]:
